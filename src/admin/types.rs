@@ -850,6 +850,9 @@ pub struct CacheMeteringConfigResponse {
     pub hit_range: Option<crate::model::cache_hit::CacheHitRange>,
     /// 运行计数器；运行时句柄缺失时为 `null`
     pub stats: Option<CacheMeteringStatsResponse>,
+    /// 仅 PUT 响应：修改已在当前进程生效、但未能写回 config.json（重启后会丢失）时的提示
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persist_warning: Option<String>,
 }
 
 /// prompt cache 本地计量模拟配置更新请求。至少提供一个字段。

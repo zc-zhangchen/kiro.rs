@@ -1309,6 +1309,9 @@ pub struct MultiTokenManager {
     persist_lock: Mutex<()>,
     /// config.json 的读改写锁。所有运行时配置入口共享，避免并发部分更新丢字段。
     config_write_lock: Mutex<()>,
+    /// 最近一次 `update_config_file` 写入后的完整配置（启动时为 `config` 的副本）。
+    /// `config` 是启动快照，运行时修改不会反映在里面。
+    latest_config: Mutex<Arc<Config>>,
     /// 多字段运行时配置的更新锁，保证“读取旧值 → 合并 patch → 应用 → 持久化”原子化。
     runtime_config_update_lock: Mutex<()>,
     /// 是否为多凭据格式（数组格式才回写；通过 add_credential 动态升级为 true）
@@ -1636,8 +1639,10 @@ impl MultiTokenManager {
         let quota_reset_recovery_enabled = config.quota_reset_recovery_enabled;
         let proxy_auto_rotate_enabled = config.proxy_auto_rotate_enabled;
         let proxy_direct_fallback_enabled = config.proxy_direct_fallback_enabled;
+        let latest_config = Arc::new(config.clone());
         let manager = Self {
             config,
+            latest_config: Mutex::new(latest_config),
             proxy: Mutex::new(proxy),
             entries: Mutex::new(entries),
             current_id: Mutex::new(initial_id),
@@ -1715,21 +1720,34 @@ impl MultiTokenManager {
         &self.config
     }
 
+    /// 最近一次运行时修改后的完整配置。与 [`Self::config`]（启动快照）不同，
+    /// 它反映 `update_config_file` 已写入（或无配置路径时仅在内存生效）的修改。
+    pub fn latest_config(&self) -> Arc<Config> {
+        self.latest_config.lock().clone()
+    }
+
     /// 串行执行一次 config.json 读改写，供所有 Admin 运行时配置入口复用。
+    /// 成功后同步更新 [`Self::latest_config`]；写入失败时快照保持不变。
     pub fn update_config_file(&self, updater: impl FnOnce(&mut Config)) -> anyhow::Result<()> {
         use anyhow::Context;
 
+        let _guard = self.config_write_lock.lock();
         let Some(path) = self.config.config_path() else {
             tracing::warn!("配置文件路径未知，配置更新仅在当前进程生效");
+            // 没有可写回的文件：只更新内存快照，后续读取仍能看到这次修改
+            let mut latest = (*self.latest_config()).clone();
+            updater(&mut latest);
+            *self.latest_config.lock() = Arc::new(latest);
             return Ok(());
         };
-        let _guard = self.config_write_lock.lock();
         let mut fresh =
             Config::load(path).with_context(|| format!("重新加载配置失败: {}", path.display()))?;
         updater(&mut fresh);
         fresh
             .save()
-            .with_context(|| format!("持久化配置失败: {}", path.display()))
+            .with_context(|| format!("持久化配置失败: {}", path.display()))?;
+        *self.latest_config.lock() = Arc::new(fresh);
+        Ok(())
     }
 
     /// 获取全局代理配置的克隆（可安全跨锁使用）

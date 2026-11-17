@@ -882,7 +882,8 @@ C >= peak_req_per_sec × entries_per_req × TTL_secs
 
 容量、落盘开关、落盘间隔、miss 诊断开关**启动时固定，运行时不可改**：
 改容量会立即触发一次大规模淘汰，不适合做热调旋钮。改这些 = 改 `config.json`
-（或环境变量）+ 重启。Admin API `GET /api/admin/cache-metering` 只读暴露当前生效值。
+（或环境变量）+ 重启。Admin API `GET /api/admin/config/cache-metering` 返回这些项的当前
+生效值（只读）；同一路径的 `PUT` 只能修改 `enabled`、`hitRangeEnabled`、`hitRange`。
 
 环境变量（优先级：`config.json` 显式值 > 环境变量 > 内置默认）：
 

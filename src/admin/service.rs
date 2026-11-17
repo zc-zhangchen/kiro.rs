@@ -772,22 +772,6 @@ impl AdminService {
         self
     }
 
-    /// 磁盘上的最新配置。`update_config_file` 只写文件、不改内存里的配置，运行时句柄缺失时
-    /// 要读文件才能拿到刚保存的值；没有路径、文件不存在或读取失败时回落到内存配置。
-    fn persisted_config(&self) -> std::borrow::Cow<'_, Config> {
-        let config = self.token_manager.config();
-        match config.config_path() {
-            Some(path) if path.exists() => match Config::load(path) {
-                Ok(fresh) => std::borrow::Cow::Owned(fresh),
-                Err(e) => {
-                    tracing::warn!("读取 {} 失败，回落到内存配置: {}", path.display(), e);
-                    std::borrow::Cow::Borrowed(config)
-                }
-            },
-            _ => std::borrow::Cow::Borrowed(config),
-        }
-    }
-
     /// 查询 prompt cache 计量模拟配置与运行指标。
     ///
     /// 运行时句柄优先（反映当前真实生效状态）；句柄缺失时回落到 config.json
@@ -819,10 +803,12 @@ impl AdminService {
                     expired_total: stats.expired_total,
                     tombstone_clears: stats.tombstone_clears,
                 }),
+                persist_warning: None,
             };
         }
 
-        let config = self.persisted_config();
+        // 用最新配置快照而不是启动快照，句柄缺失时也能读到刚保存的值
+        let config = self.token_manager.latest_config();
         CacheMeteringConfigResponse {
             enabled: config
                 .cache_metering_enabled
@@ -847,6 +833,7 @@ impl AdminService {
             hit_range_enabled: config.cache_hit_range_enabled.unwrap_or(false),
             hit_range: config.cache_hit_range,
             stats: None,
+            persist_warning: None,
         }
     }
 
@@ -898,17 +885,20 @@ impl AdminService {
                 config.cache_hit_range = hit_range;
             }
         });
-        match persisted {
-            Ok(()) => {}
+        let persist_warning = match persisted {
+            Ok(()) => None,
             Err(e) if !hit_range_changed => {
                 tracing::warn!("持久化 prompt cache 计量开关失败，仅当前进程生效: {}", e);
+                Some(format!(
+                    "已在当前进程生效，但写入 config.json 失败，重启后会恢复原值：{e}"
+                ))
             }
             Err(e) => {
                 return Err(AdminServiceError::InternalError(format!(
                     "持久化 prompt cache 计量配置失败，未生效: {e}"
                 )));
             }
-        }
+        };
 
         if let Some(meter) = &self.cache_meter {
             if let Some(enabled) = req.enabled {
@@ -919,7 +909,10 @@ impl AdminService {
             }
         }
 
-        Ok(self.get_cache_metering_config())
+        Ok(CacheMeteringConfigResponse {
+            persist_warning,
+            ..self.get_cache_metering_config()
+        })
     }
 
     /// 获取所有凭据状态（兼容旧接口，不分页）
@@ -6004,6 +5997,104 @@ mod cache_metering_config_tests {
             .expect("只改计量开关时落盘失败不应报错");
         assert!(!resp.enabled);
         assert!(!meter.is_enabled());
+    }
+
+    /// HTTP handler 经 spawn_blocking 调用：状态码与响应体映射正确。
+    #[tokio::test]
+    async fn handler_maps_status_codes_and_persist_warning() {
+        use axum::{
+            Json, body::to_bytes, extract::State, http::StatusCode, response::IntoResponse,
+        };
+        use serde_json::{Value, json};
+
+        // 父目录不存在的配置路径：写 config.json 必然失败
+        let broken_path = std::env::temp_dir()
+            .join(format!("missing-dir-{}", uuid::Uuid::new_v4()))
+            .join("config.json");
+        let cases = [
+            (
+                None,
+                json!({"hitRangeEnabled": true, "hitRange": {"minPct": 70, "maxPct": 90}}),
+                StatusCode::OK,
+                false,
+            ),
+            (
+                None,
+                json!({"hitRange": {"minPct": 90, "maxPct": 70}}),
+                StatusCode::BAD_REQUEST,
+                false,
+            ),
+            (
+                Some(broken_path.clone()),
+                json!({"hitRangeEnabled": true, "hitRange": {"minPct": 70, "maxPct": 90}}),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                false,
+            ),
+            (
+                Some(broken_path),
+                json!({"enabled": false}),
+                StatusCode::OK,
+                true,
+            ),
+        ];
+        for (path, body, status, expect_warning) in cases {
+            let config = match &path {
+                Some(path) => Config::load(path).unwrap(),
+                None => Config::default(),
+            };
+            let manager = Arc::new(crate::admin::client_keys::ClientKeyManager::new());
+            let state = crate::admin::middleware::AdminState::new(
+                "fixture-admin",
+                service_with(config).with_cache_meter(Arc::new(CacheMeter::new(None))),
+                manager,
+                Arc::new(crate::admin::usage_stats::UsageAggregator::new()),
+                Arc::new(crate::admin::trace_db::TraceStore::open_in_memory().unwrap()),
+                Arc::new(crate::admin::groups::GroupManager::new()),
+            );
+            let response = crate::admin::handlers::set_cache_metering_config(
+                State(state),
+                Json(serde_json::from_value(body.clone()).unwrap()),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), status, "{body}");
+            let json: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                json.get("persistWarning").is_some(),
+                expect_warning,
+                "{body}: {json}"
+            );
+        }
+    }
+
+    /// 没有配置文件路径时，修改只在内存快照生效，后续部分更新仍能合并。
+    #[tokio::test]
+    async fn patch_without_meter_or_config_path_uses_latest_snapshot() {
+        let service = service_with(Config::default());
+        service
+            .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                hit_range_enabled: Some(true),
+                hit_range: Some(CacheHitRangePatch {
+                    min_pct: Some(70.0),
+                    max_pct: Some(90.0),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let resp = service
+            .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                hit_range: Some(CacheHitRangePatch {
+                    min_pct: None,
+                    max_pct: Some(95.0),
+                }),
+                ..Default::default()
+            })
+            .expect("应与内存快照里的区间合并");
+        let range = resp.hit_range.unwrap();
+        assert_eq!((range.min_pct, range.max_pct), (70.0, 95.0));
+        assert!(resp.hit_range_enabled);
     }
 
     /// 没有运行时句柄时，读写都以 config.json 为准，部分更新能拿到刚保存的另一边界。

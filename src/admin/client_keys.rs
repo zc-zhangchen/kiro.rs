@@ -84,6 +84,15 @@ pub struct ClientKey {
     pub cache_hit: CacheHitOverride,
 }
 
+/// 新建 Key 时的初始计费 / 额度 / 命中率区间覆盖设置。默认值与旧版新建 Key 一致。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NewKeySettings {
+    pub billing_mode: BillingMode,
+    pub max_calls: Option<u64>,
+    pub max_credits: Option<f64>,
+    pub cache_hit: CacheHitOverride,
+}
+
 /// 鉴权结果：区分「命中」「超额」「未命中」，供中间件返回不同 HTTP 状态。
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyAuth {
@@ -203,23 +212,55 @@ impl ClientKeyManager {
         list
     }
 
-    /// 生成并保存新 Key。
+    /// 测试用：生成并保存新 Key（默认设置）。生产路径用 [`Self::create_with_settings`]。
+    #[cfg(test)]
     pub fn create(
         &self,
         name: String,
         description: Option<String>,
         group: Option<String>,
     ) -> ClientKey {
-        self.create_with_key(name, description, group, generate_client_key())
+        self.create_with_settings(name, description, group, NewKeySettings::default())
     }
 
-    /// 使用指定明文创建 Key；明文已存在时返回原条目。
+    /// 生成新 Key 并带上初始计费 / 额度 / 命中率区间覆盖，一次落盘。
+    /// 调用方负责先校验 `max_credits`（非负有限值）与 `Custom` 区间。
+    pub fn create_with_settings(
+        &self,
+        name: String,
+        description: Option<String>,
+        group: Option<String>,
+        settings: NewKeySettings,
+    ) -> ClientKey {
+        self.insert_new(name, description, group, generate_client_key(), settings)
+    }
+
+    /// 测试用：使用指定明文创建 Key；明文已存在时返回原条目。
+    #[cfg(test)]
     pub fn create_with_key(
         &self,
         name: String,
         description: Option<String>,
         group: Option<String>,
         plaintext: String,
+    ) -> ClientKey {
+        self.insert_new(
+            name,
+            description,
+            group,
+            plaintext,
+            NewKeySettings::default(),
+        )
+    }
+
+    /// 明文已存在时返回原条目（不应用 `settings`），否则按 `settings` 新建并落盘。
+    fn insert_new(
+        &self,
+        name: String,
+        description: Option<String>,
+        group: Option<String>,
+        plaintext: String,
+        settings: NewKeySettings,
     ) -> ClientKey {
         let mut inner = self.inner.write();
         if let Some(&id) = inner.by_key.get(&plaintext) {
@@ -237,17 +278,17 @@ impl ClientKeyManager {
             last_used_at: None,
             total_calls: 0,
             total_successful_calls: 0,
-            billing_mode: BillingMode::default(),
-            max_calls: None,
+            billing_mode: settings.billing_mode,
+            max_calls: settings.max_calls,
             total_input_tokens: 0,
             total_output_tokens: 0,
             total_cache_creation_tokens: 0,
             total_cache_read_tokens: 0,
             total_credits: 0.0,
-            max_credits: None,
+            max_credits: settings.max_credits,
             group: group.filter(|g| !g.trim().is_empty()),
             is_system: false,
-            cache_hit: CacheHitOverride::default(),
+            cache_hit: settings.cache_hit,
         };
         inner.by_key.insert(plaintext, id);
         inner.entries.insert(id, entry.clone());
@@ -1248,6 +1289,39 @@ mod tests {
         manager.sync_system_key("system".into(), None, c.key.clone());
         assert!(manager.list().iter().all(|k| k.id != c.id));
         assert_eq!(manager.cache_hit_override(c.id), CacheHitOverride::Inherit);
+    }
+
+    /// 新建时的计费 / 额度 / 命中率区间覆盖在同一次落盘里写入。
+    #[test]
+    fn create_with_settings_persists_all_settings_at_once() {
+        use crate::model::cache_hit::CacheHitRange;
+
+        let path =
+            std::env::temp_dir().join(format!("client-key-settings-{}.json", uuid::Uuid::new_v4()));
+        let manager = ClientKeyManager::load(&path).unwrap();
+        let custom = CacheHitOverride::Custom(CacheHitRange {
+            min_pct: 60.0,
+            max_pct: 80.0,
+        });
+        let entry = manager.create_with_settings(
+            "settings".into(),
+            None,
+            None,
+            NewKeySettings {
+                billing_mode: BillingMode::Calls,
+                max_calls: Some(10),
+                max_credits: Some(5.0),
+                cache_hit: custom,
+            },
+        );
+        assert_eq!(entry.billing_mode, BillingMode::Calls);
+
+        let reloaded = ClientKeyManager::load(&path).unwrap().list().remove(0);
+        assert_eq!(reloaded.billing_mode, BillingMode::Calls);
+        assert_eq!(reloaded.max_calls, Some(10));
+        assert_eq!(reloaded.max_credits, Some(5.0));
+        assert_eq!(reloaded.cache_hit, custom);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// 落盘在写锁外进行；并发保存后文件里是最新快照，重载后与内存一致。

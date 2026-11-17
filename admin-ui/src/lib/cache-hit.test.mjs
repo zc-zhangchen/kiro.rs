@@ -1,6 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { describeCacheHitOverride, parseCacheHitInput } from './cache-hit.ts'
+import { buildRangeBoundPatch, describeCacheHitOverride, parseCacheHitInput } from './cache-hit.ts'
+
+test('range bound patch only carries the changed bound when a range exists', () => {
+  const current = { minPct: 70, maxPct: 90 }
+  assert.deepEqual(buildRangeBoundPatch(current, 'minPct', 60), { minPct: 60 })
+  assert.deepEqual(buildRangeBoundPatch(current, 'maxPct', 95), { maxPct: 95 })
+})
+
+test('range bound patch sends both bounds when no range is stored yet', () => {
+  assert.deepEqual(buildRangeBoundPatch(null, 'minPct', 60), { minPct: 60, maxPct: 90 })
+  assert.deepEqual(buildRangeBoundPatch(null, 'maxPct', 95), { minPct: 70, maxPct: 95 })
+})
 
 test('inherit and off ignore the range inputs', () => {
   assert.deepEqual(parseCacheHitInput('inherit', 'x', ''), { ok: true, value: { mode: 'inherit' } })

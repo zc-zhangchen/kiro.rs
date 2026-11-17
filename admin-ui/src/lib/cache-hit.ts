@@ -1,4 +1,4 @@
-import type { CacheHitOverride } from '@/types/api'
+import type { CacheHitOverride, CacheHitRange } from '@/types/api'
 
 export type CacheHitMode = CacheHitOverride['mode']
 
@@ -37,6 +37,21 @@ export function parseCacheHitInput(
     return { ok: false, error: '最小命中率不能大于最大命中率' }
   }
   return { ok: true, value: { mode: 'custom', minPct, maxPct } }
+}
+
+/**
+ * 设置页修改一个边界时提交的 hitRange 部分更新。
+ * 已有区间时只带改动的边界，由服务端与最新值合并，避免拿着过期的另一边界整体覆盖；
+ * 还没有区间时服务端要求两个边界都给，另一边界取展示用的默认值。
+ */
+export function buildRangeBoundPatch(
+  current: CacheHitRange | null,
+  bound: keyof CacheHitRange,
+  next: number,
+): Partial<CacheHitRange> {
+  const patch: Partial<CacheHitRange> = current ? {} : { ...DEFAULT_CACHE_HIT_RANGE }
+  patch[bound] = next
+  return patch
 }
 
 function formatPct(n: number): string {

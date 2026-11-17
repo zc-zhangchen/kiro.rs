@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { Cpu, Bot, Sparkles, Wrench, Plus, Trash2, Save, Loader2, AlertCircle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -23,7 +23,8 @@ import { reportSaveError } from '@/components/settings/report-error'
 import { extractErrorMessage, cn, parseError } from '@/lib/utils'
 import type { CacheHitRange, CustomModelItem, AvailableModelItem } from '@/types/api'
 import { ToolCompatibilitySetting } from '@/components/settings/tool-compatibility-setting'
-import { DEFAULT_CACHE_HIT_RANGE } from '@/lib/cache-hit'
+import { DEFAULT_CACHE_HIT_RANGE, buildRangeBoundPatch } from '@/lib/cache-hit'
+import type { CacheMeteringConfigPatch } from '@/api/credentials'
 
 // ──── 厂商定义 ────────────────────────────────────────────────────────────
 
@@ -97,18 +98,30 @@ export function ModelsSection() {
   // Prompt Cache 计量模拟开关
   const { data: cacheMetering, isLoading: cacheLoading } = useCacheMeteringConfig()
   const { mutate: mutateCacheMetering } = useSetCacheMeteringConfig()
-  const cacheSaver = useFieldSaver(mutateCacheMetering, reportSaveError)
+  // 保存成功但未能写回 config.json 时（只改计量开关的应急路径）提示重启后会丢失
+  const saveCacheMetering = useCallback(
+    (
+      vars: CacheMeteringConfigPatch,
+      opts: { onSuccess?: () => void; onError?: (err: unknown) => void },
+    ) =>
+      mutateCacheMetering(vars, {
+        onError: opts.onError,
+        onSuccess: (data) => {
+          if (data.persistWarning) toast.warning(data.persistWarning)
+          opts.onSuccess?.()
+        },
+      }),
+    [mutateCacheMetering],
+  )
+  const cacheSaver = useFieldSaver(saveCacheMetering, reportSaveError)
   const cacheMeteringEnabled = cacheMetering?.enabled ?? true
   const hitRangeEnabled = cacheMetering?.hitRangeEnabled ?? false
   const hitRange = cacheMetering?.hitRange ?? null
   // 开着但没区间（手改配置）时用默认值展示，首次提交带上两个边界
   const shownRange = hitRange ?? DEFAULT_CACHE_HIT_RANGE
   // 只提交改动的边界，由服务端合并，避免拿着过期的另一边界整体覆盖
-  const saveRangeBound = (field: string, bound: keyof CacheHitRange, next: number) => {
-    const patch: Partial<CacheHitRange> = hitRange ? {} : { ...shownRange }
-    patch[bound] = next
-    cacheSaver.save(field, { hitRange: patch })
-  }
+  const saveRangeBound = (field: string, bound: keyof CacheHitRange, next: number) =>
+    cacheSaver.save(field, { hitRange: buildRangeBoundPatch(hitRange, bound, next) })
 
   // 会话粘性路由
   const { data: affinity, isLoading: affinityLoading } = useSessionAffinityConfig()

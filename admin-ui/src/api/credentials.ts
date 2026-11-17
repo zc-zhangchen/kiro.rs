@@ -707,6 +707,8 @@ export interface CacheMeteringConfig {
   hitRangeEnabled?: boolean
   /** 全局缓存命中率区间；关闭开关时仍保留 */
   hitRange?: CacheHitRange | null
+  /** 仅 PUT 响应：已在当前进程生效但未能写回 config.json（重启后会丢失） */
+  persistWarning?: string
 }
 
 /** 计量配置的部分更新；hitRange 只需带要改的边界，由服务端与当前值合并 */

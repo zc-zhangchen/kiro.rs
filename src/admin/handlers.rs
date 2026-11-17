@@ -1299,7 +1299,8 @@ pub async fn create_client_key(
     if let Some(response) = cache_hit_override_error(&payload.cache_hit) {
         return response;
     }
-    let entry = state.client_keys.create(
+    // 计费、额度、命中率区间覆盖随新建一次写入，不会留下缺设置的中间状态
+    let entry = state.client_keys.create_with_settings(
         name.to_string(),
         payload
             .description
@@ -1309,19 +1310,13 @@ pub async fn create_client_key(
             .group
             .map(|g| g.trim().to_string())
             .filter(|g| !g.is_empty()),
+        super::client_keys::NewKeySettings {
+            billing_mode: payload.billing_mode,
+            max_calls: payload.max_calls,
+            max_credits: payload.max_credits,
+            cache_hit: payload.cache_hit,
+        },
     );
-    // 创建后若指定了上限 / 命中率区间覆盖则应用（同一次写入）
-    state.client_keys.update_meta_with_cache_hit(
-        entry.id,
-        None,
-        None,
-        None,
-        Some((payload.billing_mode, payload.max_calls)),
-        Some(payload.cache_hit).filter(|v| !v.is_inherit()),
-    );
-    if let Some(v) = payload.max_credits {
-        state.client_keys.set_max_credits(entry.id, Some(v));
-    }
     Json(CreateClientKeyResponse {
         id: entry.id,
         key: entry.key,
