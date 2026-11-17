@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -99,10 +99,8 @@ pub enum KeyAuth {
 /// `by_key` 仅用于判重；鉴权扫描 `entries` 并做常量时间比较。
 pub struct ClientKeyManager {
     inner: RwLock<Inner>,
-    /// 非「跟随全局」的命中率区间覆盖（`entries` 的派生索引）。请求路径只读这里，
-    /// 不和 `inner` 抢锁 —— `record_usage` 会在持有 `inner` 写锁时同步写盘。
-    /// 只在持有 `inner` 写锁时更新，锁顺序固定为 inner → cache_hit_index。
-    cache_hit_index: RwLock<HashMap<u64, CacheHitOverride>>,
+    /// 串行化写文件，记录已落盘的最新快照版本（见 [`Self::persist`]）。
+    save_lock: Mutex<u64>,
     path: Option<PathBuf>,
 }
 
@@ -110,16 +108,8 @@ struct Inner {
     entries: HashMap<u64, ClientKey>,
     by_key: HashMap<String, u64>,
     next_id: u64,
-}
-
-impl Inner {
-    fn cache_hit_index(&self) -> HashMap<u64, CacheHitOverride> {
-        self.entries
-            .iter()
-            .filter(|(_, e)| !e.cache_hit.is_inherit())
-            .map(|(id, e)| (*id, e.cache_hit))
-            .collect()
-    }
+    /// 每次生成落盘快照时递增，用于丢弃比已落盘版本更旧的快照
+    version: u64,
 }
 
 impl ClientKeyManager {
@@ -129,15 +119,11 @@ impl ClientKeyManager {
                 entries: HashMap::new(),
                 by_key: HashMap::new(),
                 next_id: 1,
+                version: 0,
             }),
-            cache_hit_index: RwLock::new(HashMap::new()),
+            save_lock: Mutex::new(0),
             path: None,
         }
-    }
-
-    /// 按 `entries` 重建命中率覆盖索引。调用方须持有 `inner` 写锁。
-    fn refresh_cache_hit_index(&self, inner: &Inner) {
-        *self.cache_hit_index.write() = inner.cache_hit_index();
     }
 
     /// 从文件加载（不存在时返回空管理器）
@@ -163,32 +149,49 @@ impl ClientKeyManager {
             by_id.insert(ck.id, ck);
         }
 
-        let inner = Inner {
-            entries: by_id,
-            by_key,
-            next_id: max_id + 1,
-        };
         Ok(Self {
-            cache_hit_index: RwLock::new(inner.cache_hit_index()),
-            inner: RwLock::new(inner),
+            inner: RwLock::new(Inner {
+                entries: by_id,
+                by_key,
+                next_id: max_id + 1,
+                version: 0,
+            }),
+            save_lock: Mutex::new(0),
             path: Some(path),
         })
     }
 
-    fn save_locked(&self, inner: &Inner) {
-        let path = match &self.path {
-            Some(p) => p,
-            None => return,
+    /// 落盘：在写锁内生成快照，释放写锁后再写文件，避免持锁做磁盘 I/O 挡住
+    /// 请求路径上的读锁（鉴权、命中率区间覆盖查询）。并发保存时按版本号只写最新快照，
+    /// 较旧的快照不会覆盖较新的。调用后写锁已释放，调用方不能再使用 `inner`。
+    fn persist(&self, mut inner: RwLockWriteGuard<'_, Inner>) {
+        let Some(path) = &self.path else {
+            return;
         };
-        let mut list: Vec<&ClientKey> = inner.entries.values().collect();
-        list.sort_by_key(|k| k.id);
-        match serde_json::to_string_pretty(&list) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(path, json) {
-                    tracing::warn!("写入客户端 Key 文件失败: {}", e);
-                }
+        inner.version += 1;
+        let version = inner.version;
+        let json = {
+            let mut list: Vec<&ClientKey> = inner.entries.values().collect();
+            list.sort_by_key(|k| k.id);
+            serde_json::to_string_pretty(&list)
+        };
+        drop(inner);
+
+        let json = match json {
+            Ok(json) => json,
+            Err(e) => {
+                tracing::warn!("序列化客户端 Key 失败: {}", e);
+                return;
             }
-            Err(e) => tracing::warn!("序列化客户端 Key 失败: {}", e),
+        };
+        let mut written = self.save_lock.lock();
+        if version <= *written {
+            // 更新的快照已经落盘
+            return;
+        }
+        match std::fs::write(path, json) {
+            Ok(()) => *written = version,
+            Err(e) => tracing::warn!("写入客户端 Key 文件失败: {}", e),
         }
     }
 
@@ -248,7 +251,7 @@ impl ClientKeyManager {
         };
         inner.by_key.insert(plaintext, id);
         inner.entries.insert(id, entry.clone());
-        self.save_locked(&inner);
+        self.persist(inner);
         entry
     }
 
@@ -325,9 +328,7 @@ impl ClientKeyManager {
         inner.by_key = by_key;
 
         if changed {
-            // 冲突条目可能已被删除，索引随之重建
-            self.refresh_cache_hit_index(&inner);
-            self.save_locked(&inner);
+            self.persist(inner);
         }
     }
 
@@ -345,8 +346,7 @@ impl ClientKeyManager {
             None => false,
         };
         if removed {
-            self.cache_hit_index.write().remove(&id);
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         removed
     }
@@ -361,12 +361,13 @@ impl ClientKeyManager {
             None => false,
         };
         if updated {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         updated
     }
 
-    #[allow(dead_code)] // 保留的便捷接口（测试大量使用），生产路径已切换到 update_meta_with_cache_hit
+    /// 测试用便捷接口：同 [`Self::update_meta_with_cache_hit`]，不改命中率区间覆盖。
+    #[cfg(test)]
     pub fn update_meta(
         &self,
         id: u64,
@@ -413,15 +414,7 @@ impl ClientKeyManager {
             None => false,
         };
         if updated {
-            if let Some(value) = cache_hit {
-                let mut index = self.cache_hit_index.write();
-                if value.is_inherit() {
-                    index.remove(&id);
-                } else {
-                    index.insert(id, value);
-                }
-            }
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         updated
     }
@@ -477,7 +470,7 @@ impl ClientKeyManager {
             }
         }
         if affected > 0 {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         affected
     }
@@ -494,7 +487,7 @@ impl ClientKeyManager {
             }
         }
         if affected > 0 {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         affected
     }
@@ -510,7 +503,7 @@ impl ClientKeyManager {
         entry.key = new_key.clone();
         let snapshot = entry.clone();
         inner.by_key.insert(new_key, id);
-        self.save_locked(&inner);
+        self.persist(inner);
         Some(snapshot)
     }
 
@@ -531,7 +524,7 @@ impl ClientKeyManager {
             None => false,
         };
         if updated {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         updated
     }
@@ -618,7 +611,7 @@ impl ClientKeyManager {
             None => false,
         };
         if updated {
-            self.save_locked(&inner);
+            self.persist(inner);
         }
         updated
     }
@@ -639,15 +632,21 @@ impl ClientKeyManager {
             }
             entry.last_used_at = Some(Utc::now().to_rfc3339());
         }
-        self.save_locked(&inner);
+        self.persist(inner);
     }
 
     pub fn record_successful_call(&self, id: u64) {
         let mut inner = self.inner.write();
-        if let Some(entry) = inner.entries.get_mut(&id) {
-            entry.total_successful_calls = entry.total_successful_calls.saturating_add(1);
-            entry.last_used_at = Some(Utc::now().to_rfc3339());
-            self.save_locked(&inner);
+        let found = match inner.entries.get_mut(&id) {
+            Some(entry) => {
+                entry.total_successful_calls = entry.total_successful_calls.saturating_add(1);
+                entry.last_used_at = Some(Utc::now().to_rfc3339());
+                true
+            }
+            None => false,
+        };
+        if found {
+            self.persist(inner);
         }
     }
 
@@ -658,13 +657,14 @@ impl ClientKeyManager {
 }
 
 impl KeyCachePolicy for ClientKeyManager {
-    /// 只读派生索引，不碰 `inner` 锁；返回 Copy 值，不跨 await 持锁。
-    /// 未出现在索引里（跟随全局或 Key 不存在）时视为跟随全局。
+    /// 只拿读锁、返回 Copy 值，不跨 await 持锁。落盘在写锁外进行，这里不会被磁盘 I/O 挡住。
+    /// Key 不存在时视为跟随全局。
     fn cache_hit_override(&self, key_id: u64) -> CacheHitOverride {
-        self.cache_hit_index
+        self.inner
             .read()
+            .entries
             .get(&key_id)
-            .copied()
+            .map(|e| e.cache_hit)
             .unwrap_or_default()
     }
 }
@@ -1202,9 +1202,10 @@ mod tests {
         assert_eq!(restored.cache_hit, CacheHitOverride::Inherit);
     }
 
-    /// 派生索引与 entries 保持一致：改回跟随全局、删除、系统 Key 同步删冲突条目。
+    /// 覆盖设置直接跟随 entries：只改名称不动覆盖、改回跟随全局、删除、
+    /// 系统 Key 同步删冲突条目后都读到正确的值。
     #[test]
-    fn cache_hit_index_tracks_entries() {
+    fn cache_hit_override_follows_entries() {
         let manager = ClientKeyManager::new();
         let a = manager.create("a".into(), None, None);
         let b = manager.create("b".into(), None, None);
@@ -1218,13 +1219,10 @@ mod tests {
                 Some(CacheHitOverride::Off)
             ));
         }
-        assert_eq!(manager.cache_hit_index.read().len(), 2);
 
-        // 只改名称不动覆盖设置
         assert!(manager.update_meta(a.id, Some("renamed".into()), None, None, None));
         assert_eq!(manager.cache_hit_override(a.id), CacheHitOverride::Off);
 
-        // 改回跟随全局：移出索引
         assert!(manager.update_meta_with_cache_hit(
             a.id,
             None,
@@ -1233,13 +1231,11 @@ mod tests {
             None,
             Some(CacheHitOverride::Inherit)
         ));
-        assert!(!manager.cache_hit_index.read().contains_key(&a.id));
+        assert_eq!(manager.cache_hit_override(a.id), CacheHitOverride::Inherit);
 
-        // 删除：移出索引
         assert!(manager.delete(b.id));
-        assert!(manager.cache_hit_index.read().is_empty());
+        assert_eq!(manager.cache_hit_override(b.id), CacheHitOverride::Inherit);
 
-        // 系统 Key 同步时删掉明文冲突的条目，索引随之重建
         let c = manager.create("c".into(), None, None);
         assert!(manager.update_meta_with_cache_hit(
             c.id,
@@ -1252,6 +1248,36 @@ mod tests {
         manager.sync_system_key("system".into(), None, c.key.clone());
         assert!(manager.list().iter().all(|k| k.id != c.id));
         assert_eq!(manager.cache_hit_override(c.id), CacheHitOverride::Inherit);
+    }
+
+    /// 落盘在写锁外进行；并发保存后文件里是最新快照，重载后与内存一致。
+    #[test]
+    fn concurrent_saves_leave_latest_snapshot_on_disk() {
+        let path =
+            std::env::temp_dir().join(format!("client-key-persist-{}.json", uuid::Uuid::new_v4()));
+        let manager = Arc::new(ClientKeyManager::load(&path).unwrap());
+        let entry = manager.create("persist".into(), None, None);
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let manager = manager.clone();
+                scope.spawn(move || {
+                    for _ in 0..25 {
+                        manager.record_usage(&usage(entry.id, 1, 1, 0, 0, 0.0), true);
+                    }
+                });
+            }
+        });
+
+        let in_memory = manager.list().remove(0);
+        assert_eq!(in_memory.total_successful_calls, 200);
+        let reloaded = ClientKeyManager::load(&path).unwrap().list().remove(0);
+        assert_eq!(
+            reloaded.total_successful_calls, 200,
+            "较旧的快照不得覆盖最新快照"
+        );
+        assert_eq!(reloaded.total_input_tokens, in_memory.total_input_tokens);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

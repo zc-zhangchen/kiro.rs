@@ -772,6 +772,22 @@ impl AdminService {
         self
     }
 
+    /// 磁盘上的最新配置。`update_config_file` 只写文件、不改内存里的配置，运行时句柄缺失时
+    /// 要读文件才能拿到刚保存的值；没有路径、文件不存在或读取失败时回落到内存配置。
+    fn persisted_config(&self) -> std::borrow::Cow<'_, Config> {
+        let config = self.token_manager.config();
+        match config.config_path() {
+            Some(path) if path.exists() => match Config::load(path) {
+                Ok(fresh) => std::borrow::Cow::Owned(fresh),
+                Err(e) => {
+                    tracing::warn!("读取 {} 失败，回落到内存配置: {}", path.display(), e);
+                    std::borrow::Cow::Borrowed(config)
+                }
+            },
+            _ => std::borrow::Cow::Borrowed(config),
+        }
+    }
+
     /// 查询 prompt cache 计量模拟配置与运行指标。
     ///
     /// 运行时句柄优先（反映当前真实生效状态）；句柄缺失时回落到 config.json
@@ -806,7 +822,7 @@ impl AdminService {
             };
         }
 
-        let config = self.token_manager.config();
+        let config = self.persisted_config();
         CacheMeteringConfigResponse {
             enabled: config
                 .cache_metering_enabled
@@ -839,9 +855,13 @@ impl AdminService {
     /// 至少提供 `enabled` / `hitRangeEnabled` / `hitRange` 之一。`hitRange` 是部分更新，
     /// 只改提供的边界，在服务端与当前值合并。
     ///
-    /// 整个「读当前值 → 合并校验 → 落盘 → 改运行时」串行执行，避免并发 PUT 互相覆盖；
-    /// 先落盘再改运行时，落盘失败时整体返回错误、运行时保持原样，不会出现
-    /// 「页面显示已保存、重启后丢失」。
+    /// 整个「读当前值 → 合并校验 → 落盘 → 改运行时」串行执行，避免并发 PUT 互相覆盖。
+    /// 涉及命中率区间时先落盘再改运行时：落盘失败整体返回错误、运行时保持原样，
+    /// 不会出现「页面显示已保存、重启后丢失」。只改计量开关时沿用旧行为：它是应急开关，
+    /// 配置目录只读时也要能临时关掉，落盘失败只记 warn。
+    /// 配置文件路径未知时 `update_config_file` 本身就只在当前进程生效（会记 warn）。
+    ///
+    /// 内部有同步文件读写，异步上下文里应放进 `spawn_blocking` 调用。
     pub fn set_cache_metering_config(
         &self,
         req: SetCacheMeteringConfigRequest,
@@ -869,21 +889,26 @@ impl AdminService {
             ));
         }
 
-        self.token_manager
-            .update_config_file(|config| {
-                if let Some(enabled) = req.enabled {
-                    config.cache_metering_enabled = Some(enabled);
-                }
-                if hit_range_changed {
-                    config.cache_hit_range_enabled = Some(hit_range_enabled);
-                    config.cache_hit_range = hit_range;
-                }
-            })
-            .map_err(|e| {
-                AdminServiceError::InternalError(format!(
+        let persisted = self.token_manager.update_config_file(|config| {
+            if let Some(enabled) = req.enabled {
+                config.cache_metering_enabled = Some(enabled);
+            }
+            if hit_range_changed {
+                config.cache_hit_range_enabled = Some(hit_range_enabled);
+                config.cache_hit_range = hit_range;
+            }
+        });
+        match persisted {
+            Ok(()) => {}
+            Err(e) if !hit_range_changed => {
+                tracing::warn!("持久化 prompt cache 计量开关失败，仅当前进程生效: {}", e);
+            }
+            Err(e) => {
+                return Err(AdminServiceError::InternalError(format!(
                     "持久化 prompt cache 计量配置失败，未生效: {e}"
-                ))
-            })?;
+                )));
+            }
+        }
 
         if let Some(meter) = &self.cache_meter {
             if let Some(enabled) = req.enabled {
@@ -5969,6 +5994,57 @@ mod cache_metering_config_tests {
         assert!(result.is_err(), "落盘失败必须报错");
         assert!(meter.is_enabled(), "落盘失败不得改动 enabled");
         assert_eq!(meter.hit_range(), (false, None), "落盘失败不得改动区间");
+
+        // 只改计量开关：应急开关沿用旧行为，落盘失败也在当前进程生效
+        let resp = service
+            .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .expect("只改计量开关时落盘失败不应报错");
+        assert!(!resp.enabled);
+        assert!(!meter.is_enabled());
+    }
+
+    /// 没有运行时句柄时，读写都以 config.json 为准，部分更新能拿到刚保存的另一边界。
+    #[tokio::test]
+    async fn patch_without_meter_reads_persisted_config() {
+        use crate::model::cache_hit::CacheHitRange;
+
+        let path =
+            std::env::temp_dir().join(format!("cache-hit-no-meter-{}.json", uuid::Uuid::new_v4()));
+        let service = service_with(Config::load(&path).unwrap());
+        service
+            .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                hit_range_enabled: Some(true),
+                hit_range: Some(
+                    CacheHitRange {
+                        min_pct: 70.0,
+                        max_pct: 90.0,
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+        let resp = service
+            .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                hit_range: Some(CacheHitRangePatch {
+                    min_pct: Some(60.0),
+                    max_pct: None,
+                }),
+                ..Default::default()
+            })
+            .expect("应与 config.json 里刚保存的区间合并");
+        assert!(resp.hit_range_enabled);
+        assert_eq!(
+            resp.hit_range,
+            Some(CacheHitRange {
+                min_pct: 60.0,
+                max_pct: 90.0
+            })
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

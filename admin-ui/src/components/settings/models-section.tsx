@@ -262,10 +262,10 @@ export function ModelsSection() {
           <>
             <SettingNumber
               label="最小命中率"
-              hint="区间下限，不能大于最大命中率。"
+              hint="区间下限，不能大于最大命中率（由服务端按最新值校验）。"
               value={shownRange.minPct}
               min={0}
-              max={shownRange.maxPct}
+              max={100}
               unit="%"
               presets={[50, 60, 70].filter((p) => p <= shownRange.maxPct)}
               onCommit={(next) => saveRangeBound('hitRangeMin', 'minPct', next)}
@@ -277,7 +277,7 @@ export function ModelsSection() {
               label="最大命中率"
               hint="区间上限，不能小于最小命中率；两者相等时每次取固定值。"
               value={shownRange.maxPct}
-              min={shownRange.minPct}
+              min={0}
               max={100}
               unit="%"
               presets={[80, 90, 95].filter((p) => p >= shownRange.minPct)}
