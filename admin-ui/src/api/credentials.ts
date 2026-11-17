@@ -2,6 +2,7 @@ import axios from 'axios'
 import { storage } from '@/lib/storage'
 import type { QuotaAlertsResponse, UpdateQuotaAlertsRequest } from '@/types/quota-alerts'
 import type {
+  CacheHitRange,
   CredentialsStatusResponse,
   CredentialQueryParams,
   BalanceResponse,
@@ -702,6 +703,10 @@ export async function setLogGovernanceConfig(
 
 export interface CacheMeteringConfig {
   enabled: boolean
+  /** 全局缓存命中率区间开关（老版本后端不返回） */
+  hitRangeEnabled?: boolean
+  /** 全局缓存命中率区间；关闭开关时仍保留 */
+  hitRange?: CacheHitRange | null
 }
 
 /** 会话粘性路由配置 + 运行时统计 */

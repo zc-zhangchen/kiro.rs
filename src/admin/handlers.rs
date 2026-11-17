@@ -1126,7 +1126,24 @@ fn key_to_item(k: &super::client_keys::ClientKey) -> ClientKeyItem {
         max_credits: k.max_credits,
         group: k.group.clone(),
         is_system: k.is_system,
+        cache_hit: k.cache_hit,
     }
+}
+
+/// 校验 Key 的缓存命中率区间覆盖，非法时返回 400 响应，合法时返回 `None`。
+fn cache_hit_override_error(
+    value: &crate::model::cache_hit::CacheHitOverride,
+) -> Option<axum::response::Response> {
+    value.validate().err().map(|msg| {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(super::types::AdminErrorResponse::invalid_request(format!(
+                "cacheHit 无效：{}",
+                msg
+            ))),
+        )
+            .into_response()
+    })
 }
 
 /// GET /api/admin/client-keys
@@ -1273,6 +1290,9 @@ pub async fn create_client_key(
                 .into_response();
         }
     }
+    if let Some(response) = cache_hit_override_error(&payload.cache_hit) {
+        return response;
+    }
     let entry = state.client_keys.create(
         name.to_string(),
         payload
@@ -1294,6 +1314,11 @@ pub async fn create_client_key(
     );
     if let Some(v) = payload.max_credits {
         state.client_keys.set_max_credits(entry.id, Some(v));
+    }
+    if !payload.cache_hit.is_inherit() {
+        state
+            .client_keys
+            .set_cache_hit_override(entry.id, payload.cache_hit);
     }
     Json(CreateClientKeyResponse {
         id: entry.id,
@@ -1386,6 +1411,13 @@ pub async fn update_client_key(
         )
             .into_response();
     }
+    if let Some(response) = payload
+        .cache_hit
+        .as_ref()
+        .and_then(cache_hit_override_error)
+    {
+        return response;
+    }
     let description = payload
         .description
         .map(|d| if d.is_empty() { None } else { Some(d) });
@@ -1407,6 +1439,9 @@ pub async fn update_client_key(
             payload.billing_mode.map(|mode| (mode, payload.max_calls)),
         )
     {
+        if let Some(cache_hit) = payload.cache_hit {
+            state.client_keys.set_cache_hit_override(id, cache_hit);
+        }
         Json(SuccessResponse::new(format!("Key #{} 已更新", id))).into_response()
     } else {
         (

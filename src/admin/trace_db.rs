@@ -164,6 +164,8 @@ pub mod usage_source {
     pub const PROVIDER: &str = "provider";
     /// 本地 CacheMeter 按 cache_control 断点估算
     pub const SIMULATED: &str = "simulated";
+    /// 本地估算有命中，cache_read 按缓存命中率区间调整
+    pub const ADJUSTED: &str = "adjusted";
     /// 无断点 / 计量关闭：全量计入 input，缓存两项为 0
     pub const NONE: &str = "none";
 }

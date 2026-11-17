@@ -322,14 +322,26 @@ async fn main() {
         None
     };
 
+    // 缓存命中率区间：未配置视为关闭；开关与区间分开存，运行时可由 Admin API 修改。
+    let cache_hit_range_enabled = config.cache_hit_range_enabled.unwrap_or(false);
+    let cache_hit_range = config.cache_hit_range;
+    if let Some(Err(msg)) = cache_hit_range.map(|range| range.validate()) {
+        tracing::warn!(
+            "config.json cacheHitRange 无效（{}），取用时将自动规整",
+            msg
+        );
+    }
+
     let cache_meter = std::sync::Arc::new(
         CacheMeter::from_env(cache_metering_persist_path)
             .await
             .with_enabled(cache_metering_enabled)
             .with_capacity(cache_metering_capacity)
             .with_flush_interval_secs(cache_metering_flush_interval)
-            .with_miss_diagnostics(cache_metering_miss_diagnostics),
+            .with_miss_diagnostics(cache_metering_miss_diagnostics)
+            .with_hit_range(cache_hit_range_enabled, cache_hit_range),
     );
+    cache_meter.set_key_policy(client_key_manager.clone());
     cache_meter.clone().spawn_background();
     if !cache_metering_enabled {
         tracing::info!("本地 prompt cache 计量模拟已关闭，usage 将全量计入 input_tokens");
@@ -343,6 +355,15 @@ async fn main() {
             cache_metering_flush_interval,
             cache_metering_miss_diagnostics
         );
+    }
+    match (cache_hit_range_enabled, cache_hit_range) {
+        (true, Some(range)) => tracing::info!(
+            "缓存命中率区间已开启：{}% ~ {}%（仅本地估算有命中时生效，上游真值不受影响）",
+            range.min_pct,
+            range.max_pct
+        ),
+        (true, None) => tracing::warn!("缓存命中率区间已开启但未设置 cacheHitRange，不生效"),
+        (false, _) => tracing::debug!("缓存命中率区间未开启"),
     }
 
     // 会话粘性路由：绑定表过期条目定期清理（lookup 只顺手清自己命中的那条）

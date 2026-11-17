@@ -778,12 +778,15 @@ impl AdminService {
 
         if let Some(meter) = self.cache_meter.as_ref() {
             let stats = meter.stats_total();
+            let (hit_range_enabled, hit_range) = meter.hit_range();
             return CacheMeteringConfigResponse {
                 enabled: meter.is_enabled(),
                 capacity: meter.capacity(),
                 persist_enabled: meter.persist_enabled(),
                 flush_interval_secs: meter.flush_interval_secs(),
                 miss_diagnostics: meter.miss_diagnostics(),
+                hit_range_enabled,
+                hit_range,
                 stats: Some(CacheMeteringStatsResponse {
                     entries_len: meter.len(),
                     hits: stats.hits,
@@ -822,29 +825,60 @@ impl AdminService {
                 .cache_metering_miss_diagnostics
                 .or_else(CacheMeter::miss_diagnostics_from_env)
                 .unwrap_or(true),
+            hit_range_enabled: config.cache_hit_range_enabled.unwrap_or(false),
+            hit_range: config.cache_hit_range,
             stats: None,
         }
     }
 
-    /// 更新 prompt cache 计量模拟配置：改运行时原子值 + 持久化到 config.json。
+    /// 更新 prompt cache 计量模拟配置：改运行时值 + 持久化到 config.json。
+    ///
+    /// 至少提供 `enabled` / `hitRangeEnabled` / `hitRange` 之一。先校验全部字段，
+    /// 校验通过后才改运行时，并在一次 `update_config_file` 里写完，避免只生效一半。
     pub fn set_cache_metering_config(
         &self,
         req: SetCacheMeteringConfigRequest,
     ) -> Result<CacheMeteringConfigResponse, AdminServiceError> {
-        let Some(enabled) = req.enabled else {
+        if req.enabled.is_none() && req.hit_range_enabled.is_none() && req.hit_range.is_none() {
             return Err(AdminServiceError::InvalidCredential(
-                "请提供 enabled 字段".to_string(),
+                "请至少提供 enabled、hitRangeEnabled 或 hitRange 字段".to_string(),
             ));
-        };
+        }
+        if let Some(range) = &req.hit_range {
+            range.validate().map_err(|msg| {
+                AdminServiceError::InvalidCredential(format!("hitRange 无效：{msg}"))
+            })?;
+        }
+
+        // 合并出更新后的区间设置；开关打开时必须有区间可用。
+        let current = self.get_cache_metering_config();
+        let hit_range_enabled = req.hit_range_enabled.unwrap_or(current.hit_range_enabled);
+        let hit_range = req.hit_range.or(current.hit_range);
+        if hit_range_enabled && hit_range.is_none() {
+            return Err(AdminServiceError::InvalidCredential(
+                "开启命中率区间前请先设置 hitRange".to_string(),
+            ));
+        }
+        let hit_range_changed = req.hit_range_enabled.is_some() || req.hit_range.is_some();
 
         if let Some(meter) = &self.cache_meter {
-            meter.set_enabled(enabled);
+            if let Some(enabled) = req.enabled {
+                meter.set_enabled(enabled);
+            }
+            if hit_range_changed {
+                meter.set_hit_range(hit_range_enabled, hit_range);
+            }
         }
-        if let Err(e) = self
-            .token_manager
-            .update_config_file(|config| config.cache_metering_enabled = Some(enabled))
-        {
-            tracing::warn!("持久化 prompt cache 计量开关配置失败: {}", e);
+        if let Err(e) = self.token_manager.update_config_file(|config| {
+            if let Some(enabled) = req.enabled {
+                config.cache_metering_enabled = Some(enabled);
+            }
+            if hit_range_changed {
+                config.cache_hit_range_enabled = Some(hit_range_enabled);
+                config.cache_hit_range = hit_range;
+            }
+        }) {
+            tracing::warn!("持久化 prompt cache 计量配置失败: {}", e);
         }
 
         Ok(self.get_cache_metering_config())
@@ -5670,6 +5704,7 @@ mod cache_metering_config_tests {
         let resp = service
             .set_cache_metering_config(SetCacheMeteringConfigRequest {
                 enabled: Some(false),
+                ..Default::default()
             })
             .expect("PUT 应成功");
         let after = serde_json::to_value(&resp).unwrap();
@@ -5680,9 +5715,111 @@ mod cache_metering_config_tests {
             "flushIntervalSecs",
             "missDiagnostics",
             "persistEnabled",
+            "hitRangeEnabled",
+            "hitRange",
         ] {
-            assert_eq!(after[key], before[key], "{key} 是只读字段，PUT 不得改动");
+            assert_eq!(after[key], before[key], "{key} PUT 未提供，不得改动");
         }
+    }
+
+    /// 命中率区间：运行时生效、可读回、持久化；开关与区间分开存。
+    #[tokio::test]
+    async fn put_hit_range_updates_runtime_and_persists() {
+        use crate::model::cache_hit::CacheHitRange;
+
+        let path =
+            std::env::temp_dir().join(format!("cache-hit-range-{}.json", uuid::Uuid::new_v4()));
+        let meter = Arc::new(CacheMeter::new(None));
+        let service = service_with(Config::load(&path).unwrap()).with_cache_meter(meter.clone());
+
+        let before = serde_json::to_value(service.get_cache_metering_config()).unwrap();
+        assert_eq!(before["hitRangeEnabled"], false, "默认关闭");
+        assert!(before["hitRange"].is_null());
+
+        let range = CacheHitRange {
+            min_pct: 70.0,
+            max_pct: 90.0,
+        };
+        let resp = service
+            .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                hit_range_enabled: Some(true),
+                hit_range: Some(range),
+                ..Default::default()
+            })
+            .expect("PUT 应成功");
+        assert!(resp.hit_range_enabled);
+        assert_eq!(resp.hit_range, Some(range));
+        assert!(resp.enabled, "未提供 enabled 时不改动");
+        assert_eq!(meter.hit_range(), (true, Some(range)));
+
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.cache_hit_range_enabled, Some(true));
+        assert_eq!(saved.cache_hit_range, Some(range));
+        assert_eq!(
+            saved.cache_metering_enabled, None,
+            "未提供 enabled 时不写入"
+        );
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["cacheHitRangeEnabled"], true);
+        assert_eq!(
+            raw["cacheHitRange"],
+            serde_json::json!({"minPct": 70.0, "maxPct": 90.0})
+        );
+
+        // 只关开关：区间值保留
+        let resp = service
+            .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                hit_range_enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!resp.hit_range_enabled);
+        assert_eq!(resp.hit_range, Some(range));
+        assert_eq!(meter.hit_range(), (false, Some(range)));
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.cache_hit_range_enabled, Some(false));
+        assert_eq!(saved.cache_hit_range, Some(range));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 非法输入整体拒绝，不得改动任何运行时状态。
+    #[tokio::test]
+    async fn put_hit_range_rejects_invalid_input_without_side_effects() {
+        use crate::model::cache_hit::CacheHitRange;
+
+        let meter = Arc::new(CacheMeter::new(None));
+        let service = service_with(Config::default()).with_cache_meter(meter.clone());
+
+        assert!(
+            service
+                .set_cache_metering_config(SetCacheMeteringConfigRequest::default())
+                .is_err(),
+            "空请求"
+        );
+        assert!(
+            service
+                .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                    hit_range_enabled: Some(true),
+                    ..Default::default()
+                })
+                .is_err(),
+            "从未设置过区间时不能开启"
+        );
+        for (min, max) in [(90.0, 70.0), (-1.0, 50.0), (10.0, 101.0)] {
+            let result = service.set_cache_metering_config(SetCacheMeteringConfigRequest {
+                enabled: Some(false),
+                hit_range_enabled: Some(true),
+                hit_range: Some(CacheHitRange {
+                    min_pct: min,
+                    max_pct: max,
+                }),
+            });
+            assert!(result.is_err(), "[{min}, {max}] 应被拒绝");
+        }
+        assert!(meter.is_enabled(), "校验失败不得改动 enabled");
+        assert_eq!(meter.hit_range(), (false, None));
     }
 
     #[tokio::test]

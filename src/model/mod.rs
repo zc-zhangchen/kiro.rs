@@ -1,6 +1,7 @@
 //! 应用配置模型
 
 pub mod arg;
+pub mod cache_hit;
 pub mod config;
 pub mod custom_headers;
 pub mod custom_models;

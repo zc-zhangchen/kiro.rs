@@ -358,6 +358,11 @@ function UsageSourceBadge({ source }: { source?: UsageSource | null }) {
       title: '上游未下发精确用量；按客户端 cache_control 断点在本地模拟缓存命中，反映的是「前缀是否稳定」而非上游真实缓存',
       cls: 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400',
     },
+    adjusted: {
+      label: '区间调整',
+      title: '本地估算有命中；上报的 cache_read 占比按缓存命中率区间（全局或该 Key 的覆盖设置）随机取值，不是如实估算值',
+      cls: 'border-violet-500/30 bg-violet-500/10 text-violet-600 dark:text-violet-400',
+    },
     none: {
       label: '无断点',
       title: '请求未声明 cache_control 断点或计量已关闭，全量计入输入',
@@ -365,6 +370,8 @@ function UsageSourceBadge({ source }: { source?: UsageSource | null }) {
     },
   }
   const m = map[source]
+  // 后端新增来源而前端未更新时不渲染，避免整页报错
+  if (!m) return null
   return (
     <Badge variant="outline" className={`h-5 px-1.5 text-[10px] font-medium ${m.cls}`} title={m.title}>
       {m.label}

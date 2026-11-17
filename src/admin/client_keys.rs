@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use super::usage_stats::UsageRecord;
+use crate::model::cache_hit::{CacheHitOverride, KeyCachePolicy};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +78,10 @@ pub struct ClientKey {
     /// 老数据无此字段，默认 false。
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_system: bool,
+    /// 缓存命中率区间覆盖（跟随全局 / 关闭 / 自定义）。老数据无此字段，默认跟随全局；
+    /// 跟随全局时不写入文件。
+    #[serde(default, skip_serializing_if = "CacheHitOverride::is_inherit")]
+    pub cache_hit: CacheHitOverride,
 }
 
 /// 鉴权结果：区分「命中」「超额」「未命中」，供中间件返回不同 HTTP 状态。
@@ -217,6 +222,7 @@ impl ClientKeyManager {
             max_credits: None,
             group: group.filter(|g| !g.trim().is_empty()),
             is_system: false,
+            cache_hit: CacheHitOverride::default(),
         };
         inner.by_key.insert(plaintext, id);
         inner.entries.insert(id, entry.clone());
@@ -264,6 +270,7 @@ impl ClientKeyManager {
                     max_credits: None,
                     group: None,
                     is_system: true,
+                    cache_hit: CacheHitOverride::default(),
                 },
             );
             changed = true;
@@ -358,6 +365,23 @@ impl ClientKeyManager {
                     e.billing_mode = mode;
                     e.max_calls = max_calls;
                 }
+                true
+            }
+            None => false,
+        };
+        if updated {
+            self.save_locked(&inner);
+        }
+        updated
+    }
+
+    /// 设置单个 Key 的缓存命中率区间覆盖。调用方负责先校验 `Custom` 区间。
+    /// 返回 `false` 表示 Key 不存在。
+    pub fn set_cache_hit_override(&self, id: u64, value: CacheHitOverride) -> bool {
+        let mut inner = self.inner.write();
+        let updated = match inner.entries.get_mut(&id) {
+            Some(e) => {
+                e.cache_hit = value;
                 true
             }
             None => false,
@@ -596,6 +620,18 @@ impl ClientKeyManager {
     /// 获取统计后的 active Key 数（未禁用）
     pub fn active_count(&self) -> usize {
         self.inner.read().entries.values().filter(|e| !e.disabled).count()
+    }
+}
+
+impl KeyCachePolicy for ClientKeyManager {
+    /// 只拿读锁、返回 Copy 值，不跨 await 持锁。Key 不存在时视为跟随全局。
+    fn cache_hit_override(&self, key_id: u64) -> CacheHitOverride {
+        self.inner
+            .read()
+            .entries
+            .get(&key_id)
+            .map(|e| e.cache_hit)
+            .unwrap_or_default()
     }
 }
 
@@ -966,6 +1002,163 @@ mod tests {
         let legacy: CreateClientKeyRequest =
             serde_json::from_value(json!({"name": "legacy"})).unwrap();
         assert_eq!(legacy.billing_mode, BillingMode::Credits);
+    }
+
+    #[tokio::test]
+    async fn cache_hit_admin_create_update_and_list() {
+        use super::super::{handlers, middleware::AdminState, types::*};
+        use crate::model::cache_hit::CacheHitRange;
+        use axum::{
+            Json,
+            body::to_bytes,
+            extract::{Path, Query, State},
+            http::StatusCode,
+            response::IntoResponse,
+        };
+        use serde_json::{Value, json};
+
+        let manager = Arc::new(ClientKeyManager::new());
+        let tokens = Arc::new(
+            crate::kiro::token_manager::MultiTokenManager::new(
+                crate::model::config::Config::default(),
+                Vec::new(),
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let state = AdminState::new(
+            "fixture-admin",
+            crate::admin::AdminService::new(tokens, Vec::new()),
+            manager.clone(),
+            Arc::new(crate::admin::usage_stats::UsageAggregator::new()),
+            Arc::new(crate::admin::trace_db::TraceStore::open_in_memory().unwrap()),
+            Arc::new(crate::admin::groups::GroupManager::new()),
+        );
+
+        // 非法区间创建：400，且不创建 Key
+        let bad =
+            json!({"name": "bad", "cacheHit": {"mode": "custom", "minPct": 90, "maxPct": 70}});
+        let response = handlers::create_client_key(
+            State(state.clone()),
+            Json(serde_json::from_value(bad).unwrap()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(manager.list().is_empty());
+
+        let payload =
+            json!({"name": "hit", "cacheHit": {"mode": "custom", "minPct": 60, "maxPct": 80}});
+        let response = handlers::create_client_key(
+            State(state.clone()),
+            Json(serde_json::from_value(payload).unwrap()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = manager.list()[0].id;
+        assert_eq!(
+            manager.cache_hit_override(id),
+            CacheHitOverride::Custom(CacheHitRange {
+                min_pct: 60.0,
+                max_pct: 80.0
+            })
+        );
+
+        // 更新不带 cacheHit：保持不变；带 off：改为关闭；非法：400 且不改动
+        for (payload, status, expected) in [
+            (
+                json!({"name": "renamed"}),
+                StatusCode::OK,
+                CacheHitOverride::Custom(CacheHitRange {
+                    min_pct: 60.0,
+                    max_pct: 80.0,
+                }),
+            ),
+            (
+                json!({"cacheHit": {"mode": "off"}}),
+                StatusCode::OK,
+                CacheHitOverride::Off,
+            ),
+            (
+                json!({"cacheHit": {"mode": "custom", "minPct": 10, "maxPct": 120}}),
+                StatusCode::BAD_REQUEST,
+                CacheHitOverride::Off,
+            ),
+        ] {
+            let response = handlers::update_client_key(
+                State(state.clone()),
+                Path(id),
+                Json(serde_json::from_value(payload).unwrap()),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), status);
+            assert_eq!(manager.cache_hit_override(id), expected);
+        }
+
+        let response = handlers::list_client_keys(State(state), Query(ClientKeysQuery::default()))
+            .await
+            .into_response();
+        let listed: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(listed["keys"][0]["cacheHit"], json!({"mode": "off"}));
+
+        // 省略 cacheHit：跟随全局
+        let legacy: CreateClientKeyRequest =
+            serde_json::from_value(json!({"name": "legacy"})).unwrap();
+        assert_eq!(legacy.cache_hit, CacheHitOverride::Inherit);
+        let legacy: UpdateClientKeyRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(legacy.cache_hit, None);
+    }
+
+    #[test]
+    fn cache_hit_override_persists_and_legacy_defaults_to_inherit() {
+        use crate::model::cache_hit::CacheHitRange;
+
+        let path = std::env::temp_dir().join(format!(
+            "client-key-cache-hit-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let manager = ClientKeyManager::load(&path).unwrap();
+        let entry = manager.create("hit".into(), None, None);
+        // 跟随全局时不写入文件，老文件格式不变
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("cacheHit"));
+        assert_eq!(
+            manager.cache_hit_override(entry.id),
+            CacheHitOverride::Inherit
+        );
+
+        let custom = CacheHitOverride::Custom(CacheHitRange {
+            min_pct: 60.0,
+            max_pct: 80.0,
+        });
+        assert!(manager.set_cache_hit_override(entry.id, custom));
+        assert!(!manager.set_cache_hit_override(entry.id + 100, CacheHitOverride::Off));
+        assert_eq!(manager.cache_hit_override(entry.id), custom);
+        assert_eq!(
+            manager.cache_hit_override(entry.id + 100),
+            CacheHitOverride::Inherit,
+            "不存在的 Key 视为跟随全局"
+        );
+
+        let reloaded = ClientKeyManager::load(&path).unwrap();
+        assert_eq!(reloaded.cache_hit_override(entry.id), custom);
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw[0]["cacheHit"],
+            serde_json::json!({"mode": "custom", "minPct": 60.0, "maxPct": 80.0})
+        );
+        std::fs::remove_file(path).unwrap();
+
+        let mut legacy = serde_json::to_value(manager.list().remove(0)).unwrap();
+        legacy.as_object_mut().unwrap().remove("cacheHit");
+        let restored: ClientKey = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.cache_hit, CacheHitOverride::Inherit);
     }
 
     #[test]

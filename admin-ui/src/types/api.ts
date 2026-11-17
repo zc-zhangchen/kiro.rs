@@ -521,6 +521,18 @@ export type PollSocialLoginResponse = PollIdcLoginResponse
 
 export type ClientKeyBillingMode = 'credits' | 'calls'
 
+/** 缓存命中率区间（百分比，0 ≤ minPct ≤ maxPct ≤ 100） */
+export interface CacheHitRange {
+  minPct: number
+  maxPct: number
+}
+
+/** 单个 Key 的命中率区间覆盖：跟随全局 / 关闭 / 自定义 */
+export type CacheHitOverride =
+  | { mode: 'inherit' }
+  | { mode: 'off' }
+  | ({ mode: 'custom' } & CacheHitRange)
+
 export interface ClientKeyItem {
   id: number
   /** 脱敏后的 Key（仅展示） */
@@ -546,6 +558,8 @@ export interface ClientKeyItem {
   group?: string
   /** 是否系统密钥（由 config.json apiKey 同步，不可删除、可轮换） */
   isSystem: boolean
+  /** 缓存命中率区间覆盖（老版本后端不返回，视为跟随全局） */
+  cacheHit?: CacheHitOverride
 }
 
 export interface ClientKeysResponse {
@@ -574,6 +588,8 @@ export interface CreateClientKeyRequest {
   maxCredits?: number
   billingMode?: ClientKeyBillingMode
   maxCalls?: number
+  /** 缓存命中率区间覆盖（不传表示跟随全局） */
+  cacheHit?: CacheHitOverride
 }
 
 /** 创建响应：明文 Key 仅在此处返回一次 */
@@ -590,6 +606,8 @@ export interface UpdateClientKeyRequest {
   group?: string
   billingMode?: ClientKeyBillingMode
   maxCalls?: number | null
+  /** 缓存命中率区间覆盖（不传表示不修改） */
+  cacheHit?: CacheHitOverride
 }
 
 // ============ 用量统计 ============
@@ -732,7 +750,7 @@ export interface TraceRecord {
   stickyOutcome?: StickyOutcome | null
   /** 本次请求前该会话绑定的凭据；与 finalCredentialId 不同即为「换号」 */
   previousCredentialId?: number | null
-  /** token/cache 三项来源：provider（上游真值）/ simulated（本地估算）/ none（无断点） */
+  /** token/cache 三项来源：provider（上游真值）/ simulated（本地估算）/ adjusted（区间调整）/ none（无断点） */
   usageSource?: UsageSource | null
   /** 客户端 IP（X-Forwarded-For / X-Real-IP 优先，回落到 TCP 对端）；老记录为 null */
   clientIp?: string | null
@@ -740,7 +758,7 @@ export interface TraceRecord {
 }
 
 export type StickyOutcome = 'hit' | 'miss_first' | 'miss_unavailable' | 'off'
-export type UsageSource = 'provider' | 'simulated' | 'none'
+export type UsageSource = 'provider' | 'simulated' | 'adjusted' | 'none'
 
 /** 链路查询参数 */
 export interface TraceQuery {

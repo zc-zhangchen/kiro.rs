@@ -24,8 +24,10 @@ import {
 import { useGroupOptions } from '@/hooks/use-groups'
 import { listClientKeys } from '@/api/client-keys'
 import { GroupSingleSelect } from '@/components/group-select'
-import type { ClientKeyItem, ClientKeyBillingMode, CreateClientKeyResponse, ClientKeyQueryParams, SortDir } from '@/types/api'
+import type { CacheHitOverride, ClientKeyItem, ClientKeyBillingMode, CreateClientKeyResponse, ClientKeyQueryParams, SortDir } from '@/types/api'
 import { extractErrorMessage, formatCredits } from '@/lib/utils'
+import { describeCacheHitOverride, parseCacheHitInput, type CacheHitMode } from '@/lib/cache-hit'
+import { cacheHitRate, formatCacheHitRate } from '@/lib/cache-statistics'
 import { useConfirm } from '@/components/ui/confirm-dialog'
 import { ConsoleTable, type ConsoleColumn } from '@/components/console/data-table'
 import { BulkBar } from '@/components/console/bulk-bar'
@@ -107,6 +109,77 @@ function BillingFields({ id, mode, onModeChange, limit, onLimitChange, disabled 
   )
 }
 
+function CacheHitFields({ id, mode, onModeChange, min, onMinChange, max, onMaxChange, disabled }: {
+  id: string
+  mode: CacheHitMode
+  onModeChange: (mode: CacheHitMode) => void
+  min: string
+  onMinChange: (value: string) => void
+  max: string
+  onMaxChange: (value: string) => void
+  disabled: boolean
+}) {
+  return (
+    <div className="flex flex-col gap-3">
+      <div>
+        <label htmlFor={`${id}-mode`} className="text-[12px] text-muted-foreground">缓存命中率区间</label>
+        <Select
+          value={mode}
+          onValueChange={(value) => onModeChange(value === 'off' || value === 'custom' ? value : 'inherit')}
+          disabled={disabled}
+        >
+          <SelectTrigger id={`${id}-mode`}><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              <SelectItem value="inherit">跟随全局设置</SelectItem>
+              <SelectItem value="off">关闭（如实上报估算值）</SelectItem>
+              <SelectItem value="custom">自定义区间</SelectItem>
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      </div>
+      {mode === 'custom' && (
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <label htmlFor={`${id}-min`} className="text-[12px] text-muted-foreground">最小命中率（%）</label>
+            <Input
+              id={`${id}-min`}
+              type="number"
+              min="0"
+              max="100"
+              step="any"
+              inputMode="decimal"
+              placeholder="70"
+              value={min}
+              onChange={(event) => onMinChange(event.target.value)}
+              disabled={disabled}
+            />
+          </div>
+          <div>
+            <label htmlFor={`${id}-max`} className="text-[12px] text-muted-foreground">最大命中率（%）</label>
+            <Input
+              id={`${id}-max`}
+              type="number"
+              min="0"
+              max="100"
+              step="any"
+              inputMode="decimal"
+              placeholder="90"
+              value={max}
+              onChange={(event) => onMaxChange(event.target.value)}
+              disabled={disabled}
+            />
+          </div>
+        </div>
+      )}
+      <p className="-mt-1 text-[11px] text-muted-foreground">
+        只在本地估算本来就有命中时生效，上报的 cache_read 占比在区间内随机取值；上游返回的真实用量不受影响。
+        「跟随全局」使用设置页的区间（全局关闭时不生效），「自定义」在全局关闭时也生效。
+      </p>
+    </div>
+  )
+}
+
 /** 渲染「已用积分 / 上限」列。无上限时仅显示已用量。 */
 function CreditsUsage({ used, max }: { used: number; max?: number }) {
   if (max == null) {
@@ -180,6 +253,9 @@ export function ClientKeysPage() {
   const [createMaxCredits, setCreateMaxCredits] = useState('')
   const [createBillingMode, setCreateBillingMode] = useState<ClientKeyBillingMode>('credits')
   const [createMaxCalls, setCreateMaxCalls] = useState('')
+  const [createCacheHitMode, setCreateCacheHitMode] = useState<CacheHitMode>('inherit')
+  const [createCacheHitMin, setCreateCacheHitMin] = useState('')
+  const [createCacheHitMax, setCreateCacheHitMax] = useState('')
   const [createdKey, setCreatedKey] = useState<CreateClientKeyResponse | null>(null)
   const [showCreatedPlain, setShowCreatedPlain] = useState(true)
 
@@ -191,6 +267,9 @@ export function ClientKeysPage() {
   const [editMaxCredits, setEditMaxCredits] = useState('')
   const [editBillingMode, setEditBillingMode] = useState<ClientKeyBillingMode>('credits')
   const [editMaxCalls, setEditMaxCalls] = useState('')
+  const [editCacheHitMode, setEditCacheHitMode] = useState<CacheHitMode>('inherit')
+  const [editCacheHitMin, setEditCacheHitMin] = useState('')
+  const [editCacheHitMax, setEditCacheHitMax] = useState('')
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -209,6 +288,11 @@ export function ClientKeysPage() {
       toast.error('调用次数上限必须是非负安全整数')
       return
     }
+    const cacheHit = parseCacheHitInput(createCacheHitMode, createCacheHitMin, createCacheHitMax)
+    if (!cacheHit.ok) {
+      toast.error(cacheHit.error)
+      return
+    }
     try {
       const res = await createKey.mutateAsync({
         name,
@@ -217,6 +301,7 @@ export function ClientKeysPage() {
         maxCredits: maxCredits ?? undefined,
         billingMode: createBillingMode,
         maxCalls: maxCalls ?? undefined,
+        cacheHit: cacheHit.value.mode === 'inherit' ? undefined : cacheHit.value,
       })
       setCreatedKey(res)
       setCreateOpen(false)
@@ -226,6 +311,9 @@ export function ClientKeysPage() {
       setCreateMaxCredits('')
       setCreateBillingMode('credits')
       setCreateMaxCalls('')
+      setCreateCacheHitMode('inherit')
+      setCreateCacheHitMin('')
+      setCreateCacheHitMax('')
       setShowCreatedPlain(true)
     } catch (err) {
       toast.error('创建失败：' + extractErrorMessage(err))
@@ -310,6 +398,10 @@ export function ClientKeysPage() {
     setEditMaxCredits(item.maxCredits != null ? String(item.maxCredits) : '')
     setEditBillingMode(item.billingMode)
     setEditMaxCalls(item.maxCalls != null ? String(item.maxCalls) : '')
+    const cacheHit: CacheHitOverride = item.cacheHit ?? { mode: 'inherit' }
+    setEditCacheHitMode(cacheHit.mode)
+    setEditCacheHitMin(cacheHit.mode === 'custom' ? String(cacheHit.minPct) : '')
+    setEditCacheHitMax(cacheHit.mode === 'custom' ? String(cacheHit.maxPct) : '')
     setEditOpen(true)
   }
 
@@ -326,12 +418,17 @@ export function ClientKeysPage() {
       toast.error('调用次数上限必须是非负安全整数')
       return
     }
+    const cacheHit = parseCacheHitInput(editCacheHitMode, editCacheHitMin, editCacheHitMax)
+    if (!cacheHit.ok) {
+      toast.error(cacheHit.error)
+      return
+    }
     try {
       await updateKey.mutateAsync({
         id: editTarget.id,
         req: {
           name: editName.trim(), description: editDesc.trim(), group: editGroup.trim(),
-          billingMode: editBillingMode, maxCalls,
+          billingMode: editBillingMode, maxCalls, cacheHit: cacheHit.value,
         },
       })
       // 仅在上限发生变化时才调用额度接口，避免无谓写入
@@ -530,6 +627,11 @@ export function ClientKeysPage() {
                   系统
                 </Badge>
               )}
+              {describeCacheHitOverride(k.cacheHit) && (
+                <Badge variant="outline" title="该 Key 覆盖了全局缓存命中率区间设置">
+                  {describeCacheHitOverride(k.cacheHit)}
+                </Badge>
+              )}
             </div>
             {k.description && (
               <div className="truncate text-[11px] text-muted-foreground">
@@ -605,6 +707,26 @@ export function ClientKeysPage() {
         header: '输出',
         align: 'right',
         cell: (k) => <span className="console-num">{formatTokens(k.totalOutputTokens)}</span>,
+      },
+      {
+        id: 'cacheHitRate',
+        header: '缓存命中率',
+        align: 'right',
+        cell: (k) => {
+          const prompt = k.totalInputTokens + k.totalCacheCreationTokens + k.totalCacheReadTokens
+          return (
+            <span
+              className="console-num"
+              title={`缓存读取 ${formatTokens(k.totalCacheReadTokens)} / 提示词 ${formatTokens(prompt)}（输入 ${formatTokens(k.totalInputTokens)} + 缓存创建 ${formatTokens(k.totalCacheCreationTokens)} + 缓存读取）。按上报给下游的值累计，开启命中率区间时为调整后的值；重置统计后清零。`}
+            >
+              {formatCacheHitRate(cacheHitRate({
+                inputTokens: k.totalInputTokens,
+                cacheCreationTokens: k.totalCacheCreationTokens,
+                cacheReadTokens: k.totalCacheReadTokens,
+              }))}
+            </span>
+          )
+        },
       },
       {
         id: 'credits',
@@ -965,6 +1087,16 @@ export function ClientKeysPage() {
                 onLimitChange={createBillingMode === 'calls' ? setCreateMaxCalls : setCreateMaxCredits}
                 disabled={createKey.isPending}
               />
+              <CacheHitFields
+                id="create-cache-hit"
+                mode={createCacheHitMode}
+                onModeChange={setCreateCacheHitMode}
+                min={createCacheHitMin}
+                onMinChange={setCreateCacheHitMin}
+                max={createCacheHitMax}
+                onMaxChange={setCreateCacheHitMax}
+                disabled={createKey.isPending}
+              />
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setCreateOpen(false)} disabled={createKey.isPending}>
                   取消
@@ -1069,6 +1201,16 @@ export function ClientKeysPage() {
                 onModeChange={setEditBillingMode}
                 limit={editBillingMode === 'calls' ? editMaxCalls : editMaxCredits}
                 onLimitChange={editBillingMode === 'calls' ? setEditMaxCalls : setEditMaxCredits}
+                disabled={updateKey.isPending || setMaxCredits.isPending}
+              />
+              <CacheHitFields
+                id="edit-cache-hit"
+                mode={editCacheHitMode}
+                onModeChange={setEditCacheHitMode}
+                min={editCacheHitMin}
+                onMinChange={setEditCacheHitMin}
+                max={editCacheHitMax}
+                onMaxChange={setEditCacheHitMax}
                 disabled={updateKey.isPending || setMaxCredits.isPending}
               />
               <DialogFooter>

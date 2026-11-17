@@ -396,6 +396,19 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_metering_miss_diagnostics: Option<bool>,
 
+    /// 缓存命中率区间开关。未设置视为**关闭**。
+    ///
+    /// 开启且设置了 `cacheHitRange` 时，本地估算本来就有命中的请求，上报的
+    /// `cache_read` 改为在区间内随机取一个占比。上游真实 `tokenUsage` 不受影响。
+    /// 与 `cacheHitRange` 分开存，关掉开关时仍保留区间值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_range_enabled: Option<bool>,
+
+    /// 缓存命中率区间（百分比），如 `{"minPct": 70, "maxPct": 90}`。
+    /// 客户端 Key 可单独覆盖（跟随全局 / 关闭 / 自定义）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_range: Option<crate::model::cache_hit::CacheHitRange>,
+
     /// 是否启用请求链路追踪（写 traces.db）。默认 true。
     ///
     /// 关闭后：不再写入 trace 记录、不走 TraceSink，但 `GET /api/admin/traces`
@@ -630,6 +643,8 @@ impl Default for Config {
             cache_metering_persist_enabled: None,
             cache_metering_flush_interval_secs: None,
             cache_metering_miss_diagnostics: None,
+            cache_hit_range_enabled: None,
+            cache_hit_range: None,
             trace_enabled: default_trace_enabled(),
             trace_retention_days: default_trace_retention_days(),
             usage_log_retention_days: default_usage_log_retention_days(),

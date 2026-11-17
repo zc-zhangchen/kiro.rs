@@ -159,6 +159,8 @@ pub(crate) enum UsageSource {
     Provider,
     /// 本地 CacheMeter 按断点估算
     Simulated,
+    /// 本地估算有命中，cache_read 按缓存命中率区间调整
+    Adjusted,
     /// 无断点 / 计量关闭
     None,
 }
@@ -169,14 +171,17 @@ impl UsageSource {
             Self::Unknown => Option::None,
             Self::Provider => Some(usage_source::PROVIDER),
             Self::Simulated => Some(usage_source::SIMULATED),
+            Self::Adjusted => Some(usage_source::ADJUSTED),
             Self::None => Some(usage_source::NONE),
         }
     }
 
-    /// 由「上游是否给了精确用量」与「本地模拟是否覆盖到前缀」推断来源。
+    /// 由「上游是否给了精确用量」与「本地模拟是否覆盖到前缀 / 是否套用了命中率区间」推断来源。
     pub fn resolve(has_provider_usage: bool, cache_usage: &super::cache_metering::CacheUsage) -> Self {
         if has_provider_usage {
             Self::Provider
+        } else if cache_usage.hit_ratio.is_some() {
+            Self::Adjusted
         } else if cache_usage.cache_covered_est > 0 {
             Self::Simulated
         } else {
@@ -3644,6 +3649,7 @@ mod tests {
             cache_read: 25,
             cache_covered_est: 50,
             prompt_total_est: 100,
+            ..Default::default()
         };
         let provider = TokenUsage {
             uncached_input_tokens: 3,
@@ -3659,11 +3665,63 @@ mod tests {
     }
 
     #[test]
+    fn usage_source_resolve_marks_hit_range_as_adjusted() {
+        use super::super::cache_metering::CacheUsage;
+        let simulated = CacheUsage {
+            cache_read: 25,
+            cache_covered_est: 50,
+            prompt_total_est: 100,
+            ..Default::default()
+        };
+        let adjusted = CacheUsage {
+            hit_ratio: Some(0.8),
+            ..simulated
+        };
+        assert_eq!(
+            UsageSource::resolve(false, &simulated),
+            UsageSource::Simulated
+        );
+        assert_eq!(
+            UsageSource::resolve(false, &adjusted),
+            UsageSource::Adjusted
+        );
+        assert_eq!(
+            UsageSource::resolve(true, &adjusted),
+            UsageSource::Provider,
+            "上游真值优先"
+        );
+        assert_eq!(
+            UsageSource::resolve(false, &CacheUsage::default()),
+            UsageSource::None
+        );
+        assert_eq!(UsageSource::Adjusted.as_db(), Some("adjusted"));
+
+        // 非流式：上游真值不受区间影响；回退时按区间拆分
+        let provider = TokenUsage {
+            uncached_input_tokens: 3,
+            output_tokens: 11,
+            cache_read_input_tokens: 7,
+            cache_write_input_tokens: 4,
+        };
+        assert_eq!(
+            resolve_non_stream_usage(100, Some(80), 9, adjusted, Some(provider)),
+            (3, 11, 4, 7)
+        );
+        // context 80 - output 9 = 71；read = round(71 × 0.8) = 57，剩 14；
+        // 估算 creation 18 封顶为 14 − 1 = 13，input 留 1
+        assert_eq!(
+            resolve_non_stream_usage(100, Some(80), 9, adjusted, None),
+            (1, 9, 13, 57)
+        );
+    }
+
+    #[test]
     fn non_stream_usage_falls_back_to_context_and_cache_split() {
         let cache_usage = super::super::cache_metering::CacheUsage {
             cache_read: 25,
             cache_covered_est: 50,
             prompt_total_est: 100,
+            ..Default::default()
         };
 
         // context 80 - output 9 = 71，再按 50/100 分摊：35 / 18 / 18。

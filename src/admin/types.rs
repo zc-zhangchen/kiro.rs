@@ -829,8 +829,8 @@ pub struct CacheMeteringStatsResponse {
 
 /// prompt cache 本地计量模拟配置响应。
 ///
-/// 除 `enabled` 外均为**只读**：容量、落盘开关、落盘间隔、miss 诊断开关
-/// 启动时固定，改这些等于改 `config.json` + 重启。
+/// `enabled`、`hitRangeEnabled`、`hitRange` 运行时可改；其余均为**只读**：容量、
+/// 落盘开关、落盘间隔、miss 诊断开关启动时固定，改这些等于改 `config.json` + 重启。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheMeteringConfigResponse {
@@ -844,16 +844,24 @@ pub struct CacheMeteringConfigResponse {
     pub flush_interval_secs: u64,
     /// miss 归因是否开启
     pub miss_diagnostics: bool,
+    /// 全局缓存命中率区间是否开启
+    pub hit_range_enabled: bool,
+    /// 全局缓存命中率区间；关闭开关时仍保留
+    pub hit_range: Option<crate::model::cache_hit::CacheHitRange>,
     /// 运行计数器；运行时句柄缺失时为 `null`
     pub stats: Option<CacheMeteringStatsResponse>,
 }
 
-/// prompt cache 本地计量模拟配置更新请求。
+/// prompt cache 本地计量模拟配置更新请求。至少提供一个字段。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCacheMeteringConfigRequest {
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub hit_range_enabled: Option<bool>,
+    #[serde(default)]
+    pub hit_range: Option<crate::model::cache_hit::CacheHitRange>,
 }
 
 /// 会话粘性路由配置 + 运行时统计响应。
@@ -1228,6 +1236,8 @@ pub struct ClientKeyItem {
     /// 是否系统密钥（由 config.json apiKey 同步，不可删除、可轮换）
     #[serde(default)]
     pub is_system: bool,
+    /// 缓存命中率区间覆盖
+    pub cache_hit: crate::model::cache_hit::CacheHitOverride,
 }
 
 /// 客户端 Key 列表响应
@@ -1319,6 +1329,9 @@ pub struct CreateClientKeyRequest {
     pub billing_mode: super::client_keys::BillingMode,
     #[serde(default)]
     pub max_calls: Option<u64>,
+    /// 缓存命中率区间覆盖（省略表示跟随全局）
+    #[serde(default)]
+    pub cache_hit: crate::model::cache_hit::CacheHitOverride,
 }
 
 /// 创建客户端 Key 响应（明文 Key 仅在此处返回一次）
@@ -1341,6 +1354,9 @@ pub struct UpdateClientKeyRequest {
     pub group: Option<String>,
     pub billing_mode: Option<super::client_keys::BillingMode>,
     pub max_calls: Option<u64>,
+    /// 缓存命中率区间覆盖（省略表示不修改）
+    #[serde(default)]
+    pub cache_hit: Option<crate::model::cache_hit::CacheHitOverride>,
 }
 
 /// 设置客户端 Key 的积分使用上限

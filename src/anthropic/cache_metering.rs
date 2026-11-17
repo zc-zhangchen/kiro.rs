@@ -33,6 +33,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::model::cache_hit::{CacheHitRange, KeyCachePolicy};
+
 /// 未配置时的默认条目上限。
 ///
 /// 选型公式：`C >= peak_req_per_sec * entries_per_req * TTL_secs`。
@@ -102,11 +104,26 @@ pub struct CacheUsage {
     pub cache_covered_est: i32,
     /// 整个 prompt 的 estimate token 总量（比例分摊的分母）。
     pub prompt_total_est: i32,
+    /// 命中率区间取到的命中率（`[0, 1]`）。只在本地估算有命中且区间生效时为 `Some`，
+    /// 每个请求只取一次，保证同一请求多次 `split_against_total` 结果一致。
+    pub hit_ratio: Option<f64>,
 }
 
 impl CacheUsage {
     /// 按真实 total 口径把 prompt 拆成三个互斥的部分，返回
     /// `(input_tokens, cache_creation, cache_read)`，相加严格 == `total_real`。
+    ///
+    /// `hit_ratio` 为 `None` 时按估算如实拆分（见 [`Self::split_estimated`]）；
+    /// 为 `Some(h)` 时改用命中率区间（见 [`apply_hit_ratio`]）。
+    pub fn split_against_total(&self, total_real: i32) -> (i32, i32, i32) {
+        let estimated = self.split_estimated(total_real);
+        match self.hit_ratio {
+            Some(h) => apply_hit_ratio(total_real.max(0), h, estimated),
+            None => estimated,
+        }
+    }
+
+    /// 按本地估算如实拆分。
     ///
     /// 语义与 Anthropic 官方 usage 字段一致，不做任何计费向的再加工：
     /// - `cache_read`：命中此前写入过的最长前缀（本次无需重新处理的部分）
@@ -114,7 +131,7 @@ impl CacheUsage {
     /// - `input_tokens`：最深断点之后未被缓存覆盖的尾部
     ///
     /// estimate 口径与真实 total 口径的尺度差异通过无量纲比例分摊消除。
-    pub fn split_against_total(&self, total_real: i32) -> (i32, i32, i32) {
+    fn split_estimated(&self, total_real: i32) -> (i32, i32, i32) {
         let total = total_real.max(0);
         if self.cache_covered_est <= 0 || self.prompt_total_est <= 0 {
             return (total, 0, 0);
@@ -147,6 +164,23 @@ impl CacheUsage {
 
         (uncached_tail, cache_creation, cache_read)
     }
+}
+
+/// 按命中率 h 重新拆分 `total`，`estimated` 为如实估算的 `(input, creation, read)`。
+///
+/// - `read = round(total × h)`，钳到 `[0, total − 1]`，给 input 至少留 1（#111）；
+/// - `creation` 不超过估算值（本次新写入的量不会因为改了命中率而变多），
+///   同时给 input 留 1；
+/// - 剩余全部计入 input。三项相加严格 == `total`。
+fn apply_hit_ratio(total: i32, h: f64, estimated: (i32, i32, i32)) -> (i32, i32, i32) {
+    if total <= 1 || !h.is_finite() {
+        return estimated;
+    }
+    let read = ((total as f64) * h.clamp(0.0, 1.0)).round() as i32;
+    let read = read.clamp(0, total - 1);
+    let rest = total - read;
+    let creation = estimated.1.clamp(0, rest - 1);
+    (rest - creation, creation, read)
 }
 
 /// 异步装箱 Future 别名
@@ -455,6 +489,11 @@ pub struct CacheMeter {
     miss_diagnostics: bool,
     /// 落盘间隔（秒），构造后不变
     flush_interval_secs: u64,
+    /// 全局命中率区间：`(开关, 区间)`，运行时可由 Admin API 修改。
+    /// 两者分开存，关掉开关时仍保留区间值。
+    hit_range: parking_lot::RwLock<(bool, Option<CacheHitRange>)>,
+    /// 客户端 Key 覆盖策略，启动时注入一次；未注入时所有 Key 视为跟随全局。
+    key_policy: std::sync::OnceLock<Arc<dyn KeyCachePolicy>>,
 }
 
 /// 单次查找的结果与 miss 归因。
@@ -568,7 +607,48 @@ impl CacheMeter {
             capacity: DEFAULT_CAPACITY,
             miss_diagnostics: true,
             flush_interval_secs: DEFAULT_FLUSH_INTERVAL_SECS,
+            hit_range: parking_lot::RwLock::new((false, None)),
+            key_policy: std::sync::OnceLock::new(),
         }
+    }
+
+    /// 当前全局命中率区间设置 `(开关, 区间)`。
+    pub fn hit_range(&self) -> (bool, Option<CacheHitRange>) {
+        *self.hit_range.read()
+    }
+
+    /// 运行时修改全局命中率区间。
+    pub fn set_hit_range(&self, enabled: bool, range: Option<CacheHitRange>) {
+        *self.hit_range.write() = (enabled, range);
+    }
+
+    /// builder 风格设置初始全局命中率区间。
+    pub fn with_hit_range(self, enabled: bool, range: Option<CacheHitRange>) -> Self {
+        self.set_hit_range(enabled, range);
+        self
+    }
+
+    /// 注入客户端 Key 覆盖策略。只能注入一次，重复调用忽略。
+    pub fn set_key_policy(&self, policy: Arc<dyn KeyCachePolicy>) {
+        if self.key_policy.set(policy).is_err() {
+            tracing::warn!("CacheMeter key policy 已注入，忽略重复注入");
+        }
+    }
+
+    /// 解析某个 Key 本次生效的命中率区间（已规整）；`None` 表示不套用。
+    fn effective_hit_range(&self, key_id: u64) -> Option<CacheHitRange> {
+        let global = match self.hit_range() {
+            (true, range) => range,
+            (false, _) => None,
+        };
+        let key_override = self
+            .key_policy
+            .get()
+            .map(|policy| policy.cache_hit_override(key_id))
+            .unwrap_or_default();
+        key_override
+            .resolve(global)
+            .and_then(CacheHitRange::sanitized)
     }
 
     /// 计量模拟是否启用。
@@ -1532,11 +1612,13 @@ pub async fn compute_cache_usage(
         .map(|bp| cum_tokens[bp.block_idx])
         .unwrap_or(0);
 
-    CacheUsage {
-        cache_read: max_read_tokens as i32,
-        cache_covered_est: covered_tokens as i32,
-        prompt_total_est: prompt_total_est as i32,
-    }
+    finish_cache_usage(
+        cache,
+        key_id,
+        max_read_tokens,
+        covered_tokens,
+        prompt_total_est,
+    )
 }
 
 /// 同步计算本地缓存覆盖情况（仅使用进程内内存存储，供无异步上下文或纯同步测试复用）。
@@ -1644,10 +1726,37 @@ pub fn compute_cache_usage_sync(
         .map(|bp| cum_tokens[bp.block_idx])
         .unwrap_or(0);
 
+    finish_cache_usage(
+        cache,
+        key_id,
+        max_read_tokens,
+        covered_tokens,
+        prompt_total_est,
+    )
+}
+
+/// 异步 / 同步两个 `compute_cache_usage*` 的公共收尾：组装 [`CacheUsage`]，
+/// 本地估算有命中时按 Key 生效的命中率区间取一次 h。首轮（`read == 0`）不套用。
+fn finish_cache_usage(
+    cache: &CacheMeter,
+    key_id: u64,
+    max_read_tokens: u32,
+    covered_tokens: u32,
+    prompt_total_est: u32,
+) -> CacheUsage {
+    let hit_ratio = if max_read_tokens > 0 {
+        cache
+            .effective_hit_range(key_id)
+            .map(|range| range.sample_ratio())
+    } else {
+        None
+    };
+
     CacheUsage {
         cache_read: max_read_tokens as i32,
         cache_covered_est: covered_tokens as i32,
         prompt_total_est: prompt_total_est as i32,
+        hit_ratio,
     }
 }
 
@@ -1952,6 +2061,7 @@ mod tests {
             cache_read: 30,
             cache_covered_est: 80,
             prompt_total_est: 100,
+            ..Default::default()
         };
         let (input, creation, read) = u.split_against_total(1000);
         assert_eq!(input + creation + read, 1000);
@@ -1967,6 +2077,7 @@ mod tests {
             cache_read: 0,
             cache_covered_est: 100,
             prompt_total_est: 100,
+            ..Default::default()
         };
         let (input, creation, read) = u.split_against_total(94_000);
         assert_eq!(input, 1);
@@ -1976,6 +2087,7 @@ mod tests {
             cache_read: 100,
             cache_covered_est: 100,
             prompt_total_est: 100,
+            ..Default::default()
         };
         let (input, creation, read) = hit.split_against_total(94_000);
         assert_eq!(input, 1);
@@ -1992,8 +2104,185 @@ mod tests {
             cache_read: 0,
             cache_covered_est: 0,
             prompt_total_est: 100,
+            ..Default::default()
         };
         assert_eq!(u.split_against_total(500), (500, 0, 0));
+    }
+
+    // ---- 缓存命中率区间 ----
+
+    use crate::model::cache_hit::{CacheHitOverride, CacheHitRange, KeyCachePolicy};
+
+    fn hit_range(min: f64, max: f64) -> CacheHitRange {
+        CacheHitRange {
+            min_pct: min,
+            max_pct: max,
+        }
+    }
+
+    /// 按 key_id 返回固定覆盖设置的测试策略，未列出的 Key 视为跟随全局。
+    struct FixedPolicy(HashMap<u64, CacheHitOverride>);
+
+    impl KeyCachePolicy for FixedPolicy {
+        fn cache_hit_override(&self, key_id: u64) -> CacheHitOverride {
+            self.0.get(&key_id).copied().unwrap_or_default()
+        }
+    }
+
+    /// 同一请求连发两轮，返回第二轮（命中轮）的结果。不同 key_id 的种子互相隔离。
+    fn second_round_usage(cache: &CacheMeter, key_id: u64) -> CacheUsage {
+        let req = build_request_with_system_breakpoint();
+        let first = compute_cache_usage_sync(cache, &req, key_id);
+        assert_eq!(first.cache_read, 0);
+        assert_eq!(first.hit_ratio, None, "首轮不套用区间");
+        let second = compute_cache_usage_sync(cache, &req, key_id);
+        assert!(second.cache_read > 0, "第二轮应命中");
+        second
+    }
+
+    #[test]
+    fn hit_range_default_off_keeps_estimate() {
+        let cache = CacheMeter::new(None);
+        assert_eq!(cache.hit_range(), (false, None));
+        let u = second_round_usage(&cache, 1);
+        assert_eq!(u.hit_ratio, None);
+        assert_eq!(u.split_against_total(10_000), u.split_estimated(10_000));
+    }
+
+    #[test]
+    fn hit_range_global_applies_on_hit_round_only() {
+        let cache = CacheMeter::new(None).with_hit_range(true, Some(hit_range(70.0, 90.0)));
+        let req = build_request_with_system_breakpoint();
+        let total = 10_000;
+
+        let first = compute_cache_usage_sync(&cache, &req, 1);
+        assert_eq!(first.hit_ratio, None, "首轮不套用区间");
+        assert_eq!(
+            first.split_against_total(total),
+            first.split_estimated(total)
+        );
+
+        for _ in 0..200 {
+            let u = compute_cache_usage_sync(&cache, &req, 1);
+            let h = u.hit_ratio.expect("命中轮应套用区间");
+            assert!((0.7..=0.9).contains(&h), "h={h}");
+            let (input, creation, read) = u.split_against_total(total);
+            assert_eq!(input + creation + read, total);
+            assert!(input >= 1);
+            assert_eq!(read, (total as f64 * h).round() as i32);
+        }
+    }
+
+    #[test]
+    fn hit_range_min_equals_max_is_deterministic() {
+        let cache = CacheMeter::new(None).with_hit_range(true, Some(hit_range(80.0, 80.0)));
+        let u = second_round_usage(&cache, 1);
+        assert_eq!(u.hit_ratio, Some(0.8));
+        // 估算的 creation 为 0，剩余全部计入 input
+        assert_eq!(u.split_against_total(1000), (200, 0, 800));
+    }
+
+    #[test]
+    fn hit_range_disabled_keeps_range_but_does_not_apply() {
+        let cache = CacheMeter::new(None).with_hit_range(false, Some(hit_range(70.0, 90.0)));
+        assert_eq!(second_round_usage(&cache, 1).hit_ratio, None);
+        assert_eq!(cache.hit_range(), (false, Some(hit_range(70.0, 90.0))));
+    }
+
+    #[test]
+    fn hit_range_key_override_off_and_custom() {
+        let cache = CacheMeter::new(None).with_hit_range(true, Some(hit_range(70.0, 90.0)));
+        cache.set_key_policy(Arc::new(FixedPolicy(HashMap::from([
+            (1, CacheHitOverride::Off),
+            (2, CacheHitOverride::Custom(hit_range(50.0, 50.0))),
+        ]))));
+
+        assert_eq!(second_round_usage(&cache, 1).hit_ratio, None, "Off 不套用");
+        assert_eq!(
+            second_round_usage(&cache, 2).hit_ratio,
+            Some(0.5),
+            "Custom 覆盖全局"
+        );
+        let inherit = second_round_usage(&cache, 3)
+            .hit_ratio
+            .expect("Inherit 跟随全局");
+        assert!((0.7..=0.9).contains(&inherit));
+
+        // 全局关闭：Inherit 不套用，Custom 仍生效
+        cache.set_hit_range(false, Some(hit_range(70.0, 90.0)));
+        let req = build_request_with_system_breakpoint();
+        assert_eq!(compute_cache_usage_sync(&cache, &req, 3).hit_ratio, None);
+        assert_eq!(
+            compute_cache_usage_sync(&cache, &req, 2).hit_ratio,
+            Some(0.5)
+        );
+    }
+
+    #[test]
+    fn hit_range_invalid_runtime_range_is_sanitized() {
+        // 手改配置文件绕过校验：min > max 时交换，越界钳到 [0, 100]
+        let cache = CacheMeter::new(None).with_hit_range(true, Some(hit_range(120.0, 100.0)));
+        assert_eq!(second_round_usage(&cache, 1).hit_ratio, Some(1.0));
+        cache.set_hit_range(true, Some(hit_range(f64::NAN, 50.0)));
+        let req = build_request_with_system_breakpoint();
+        assert_eq!(compute_cache_usage_sync(&cache, &req, 1).hit_ratio, None);
+    }
+
+    #[test]
+    fn apply_hit_ratio_edges() {
+        let u = CacheUsage {
+            cache_read: 50,
+            cache_covered_est: 80,
+            prompt_total_est: 100,
+            hit_ratio: Some(1.0),
+        };
+        // total 为 0 / 1：沿用估算结果，不 panic
+        assert_eq!(u.split_against_total(0), (0, 0, 0));
+        assert_eq!(u.split_against_total(-5), (0, 0, 0));
+        assert_eq!(u.split_against_total(1), (1, 0, 0));
+        // h = 1.0：read 钳到 total − 1，input 留 1
+        assert_eq!(u.split_against_total(1000), (1, 0, 999));
+
+        // h = 0：read 为 0，creation 保持估算值，其余计入 input
+        let zero = CacheUsage {
+            hit_ratio: Some(0.0),
+            ..u
+        };
+        assert_eq!(zero.split_estimated(1000), (200, 300, 500));
+        assert_eq!(zero.split_against_total(1000), (700, 300, 0));
+
+        // 估算 creation 与 input 都是 0（全部命中）时，剩余全部计入 input
+        let all_hit = CacheUsage {
+            cache_read: 100,
+            cache_covered_est: 100,
+            prompt_total_est: 100,
+            hit_ratio: Some(0.6),
+        };
+        assert_eq!(all_hit.split_estimated(1000), (1, 0, 999));
+        assert_eq!(all_hit.split_against_total(1000), (400, 0, 600));
+    }
+
+    #[test]
+    fn apply_hit_ratio_does_not_inflate_creation() {
+        // 估算 read 950 / creation 40 / input 10，降到 70%：差额进 input，creation 不变
+        let low = CacheUsage {
+            cache_read: 950,
+            cache_covered_est: 990,
+            prompt_total_est: 1000,
+            hit_ratio: Some(0.7),
+        };
+        assert_eq!(low.split_estimated(1000), (10, 40, 950));
+        assert_eq!(low.split_against_total(1000), (260, 40, 700));
+
+        // 估算 read 500 / creation 450 / input 50，升到 98%：creation 封顶为剩余 − 1
+        let high = CacheUsage {
+            cache_read: 500,
+            cache_covered_est: 950,
+            prompt_total_est: 1000,
+            hit_ratio: Some(0.98),
+        };
+        assert_eq!(high.split_estimated(1000), (50, 450, 500));
+        assert_eq!(high.split_against_total(1000), (1, 19, 980));
     }
 
     #[test]
@@ -4079,6 +4368,7 @@ mod tests {
             cache_read: 100_000,
             cache_covered_est: 100_000,
             prompt_total_est: 101_000,
+            ..Default::default()
         };
 
         let (input, creation, read) = usage.split_against_total(101_000);

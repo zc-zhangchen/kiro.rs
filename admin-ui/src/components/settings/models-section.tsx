@@ -23,6 +23,7 @@ import { reportSaveError } from '@/components/settings/report-error'
 import { extractErrorMessage, cn, parseError } from '@/lib/utils'
 import type { CustomModelItem, AvailableModelItem } from '@/types/api'
 import { ToolCompatibilitySetting } from '@/components/settings/tool-compatibility-setting'
+import { DEFAULT_CACHE_HIT_RANGE } from '@/lib/cache-hit'
 
 // ──── 厂商定义 ────────────────────────────────────────────────────────────
 
@@ -98,6 +99,8 @@ export function ModelsSection() {
   const { mutate: mutateCacheMetering } = useSetCacheMeteringConfig()
   const cacheSaver = useFieldSaver(mutateCacheMetering, reportSaveError)
   const cacheMeteringEnabled = cacheMetering?.enabled ?? true
+  const hitRangeEnabled = cacheMetering?.hitRangeEnabled ?? false
+  const hitRange = cacheMetering?.hitRange ?? null
 
   // 会话粘性路由
   const { data: affinity, isLoading: affinityLoading } = useSessionAffinityConfig()
@@ -225,6 +228,64 @@ export function ModelsSection() {
           saved={cacheSaver.isSaved('cacheMetering')}
           disabled={cacheLoading}
         />
+        <SettingSwitch
+          label="缓存命中率区间"
+          hint={
+            hitRangeEnabled && hitRange
+              ? `本地估算有命中的请求，上报的 cache_read 占比改为在 ${hitRange.minPct}% ~ ${hitRange.maxPct}% 内随机取值（每个请求取一次），NewAPI 按该值计缓存读取费用（Claude 默认 0.1x）。首轮、无断点、已过期的请求和上游返回的真实用量不受影响；需开启上方计量模拟。用量统计、Key 累计值记录的也是调整后的值。客户端 Key 页可按 Key 覆盖。`
+              : '关闭时如实上报本地估算的命中量。客户端 Key 设为「自定义区间」时，仍按该 Key 自己的区间生效。'
+          }
+          checked={hitRangeEnabled}
+          onChange={(next) =>
+            cacheSaver.save(
+              'hitRangeEnabled',
+              next && !hitRange
+                ? { hitRangeEnabled: true, hitRange: DEFAULT_CACHE_HIT_RANGE }
+                : { hitRangeEnabled: next },
+            )
+          }
+          pending={cacheSaver.isSaving('hitRangeEnabled')}
+          saved={cacheSaver.isSaved('hitRangeEnabled')}
+          disabled={cacheLoading}
+        />
+        {hitRangeEnabled && hitRange && (
+          <>
+            <SettingNumber
+              label="最小命中率"
+              hint="区间下限，不能大于最大命中率。"
+              value={hitRange.minPct}
+              min={0}
+              max={hitRange.maxPct}
+              unit="%"
+              presets={[50, 60, 70].filter((p) => p <= hitRange.maxPct)}
+              onCommit={(next) =>
+                cacheSaver.save('hitRangeMin', {
+                  hitRange: { minPct: next, maxPct: hitRange.maxPct },
+                })
+              }
+              pending={cacheSaver.isSaving('hitRangeMin')}
+              saved={cacheSaver.isSaved('hitRangeMin')}
+              disabled={cacheLoading}
+            />
+            <SettingNumber
+              label="最大命中率"
+              hint="区间上限，不能小于最小命中率；两者相等时每次取固定值。"
+              value={hitRange.maxPct}
+              min={hitRange.minPct}
+              max={100}
+              unit="%"
+              presets={[80, 90, 95].filter((p) => p >= hitRange.minPct)}
+              onCommit={(next) =>
+                cacheSaver.save('hitRangeMax', {
+                  hitRange: { minPct: hitRange.minPct, maxPct: next },
+                })
+              }
+              pending={cacheSaver.isSaving('hitRangeMax')}
+              saved={cacheSaver.isSaved('hitRangeMax')}
+              disabled={cacheLoading}
+            />
+          </>
+        )}
       </SettingGroup>
 
       <SettingGroup

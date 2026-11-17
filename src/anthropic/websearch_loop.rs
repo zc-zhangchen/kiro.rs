@@ -884,12 +884,14 @@ impl WebSearchUsageSettlement {
         }
     }
 
-    /// 合并本轮 usage 来源。聚合值只要包含模拟缓存就不能标成 provider 真值。
+    /// 合并本轮 usage 来源。聚合值只要包含模拟缓存就不能标成 provider 真值；
+    /// 任一轮套用了命中率区间则标 adjusted，优先级 adjusted > simulated > none。
     fn note_source(&mut self, round_source: UsageSource) {
         self.source = match (self.source, round_source) {
             (UsageSource::Unknown, next) => next,
             (current, UsageSource::Unknown) => current,
             (UsageSource::Provider, UsageSource::Provider) => UsageSource::Provider,
+            (UsageSource::Adjusted, _) | (_, UsageSource::Adjusted) => UsageSource::Adjusted,
             (UsageSource::Simulated, _) | (_, UsageSource::Simulated) => UsageSource::Simulated,
             _ => UsageSource::None,
         };
@@ -3210,6 +3212,7 @@ mod tests {
             cache_read: 50,
             cache_covered_est: 80,
             prompt_total_est: 100,
+            ..Default::default()
         };
         let (provider_usage, provider_source) = provider_round.resolved_token_usage(888, simulated);
         assert_eq!(provider_source, UsageSource::Provider);
@@ -3299,6 +3302,7 @@ mod tests {
             cache_read: 60,
             cache_covered_est: 80,
             prompt_total_est: 100,
+            ..Default::default()
         };
 
         let (usage, source) = round.resolved_token_usage(999, cache_usage);
@@ -3420,6 +3424,52 @@ mod tests {
         settlement.note_source(UsageSource::Provider);
         assert_eq!(settlement.source, UsageSource::Simulated);
         settlement.settled = true;
+    }
+
+    #[test]
+    fn settlement_source_keeps_adjusted_over_other_sources() {
+        let hook = || UsageRecordHook {
+            recorder: None,
+            aggregator: None,
+            client_keys: None,
+            key_id: 0,
+            model: "gpt-5.6-sol".to_string(),
+            started_at: std::time::Instant::now(),
+            count_call: true,
+        };
+        for rounds in [
+            [
+                UsageSource::Adjusted,
+                UsageSource::Adjusted,
+                UsageSource::Adjusted,
+            ],
+            [
+                UsageSource::Provider,
+                UsageSource::Adjusted,
+                UsageSource::Provider,
+            ],
+            [
+                UsageSource::Adjusted,
+                UsageSource::Simulated,
+                UsageSource::None,
+            ],
+            [
+                UsageSource::None,
+                UsageSource::Unknown,
+                UsageSource::Adjusted,
+            ],
+        ] {
+            let mut settlement = WebSearchUsageSettlement::without_trace(hook());
+            for source in rounds {
+                settlement.note_source(source);
+            }
+            assert_eq!(
+                settlement.source,
+                UsageSource::Adjusted,
+                "rounds={rounds:?}"
+            );
+            settlement.settled = true;
+        }
     }
 
     #[test]

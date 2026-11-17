@@ -391,6 +391,8 @@ Admin API 鉴权同样支持：
 | `cacheMeteringPersistEnabled` | `false` | 是否把计量快照落到 `cache_metering.json`（**0.9.x 起默认关闭**） |
 | `cacheMeteringFlushIntervalSecs` | `300` | 快照落盘间隔（秒），钳到 `[10, 3600]`，仅在落盘开启时有意义 |
 | `cacheMeteringMissDiagnostics` | `true` | 是否开启 miss 归因墓碑表（约 3MB 封顶），关闭后 `missEvicted` 退化为 `missNoEntry` |
+| `cacheHitRangeEnabled` | `false` | 是否开启缓存命中率区间，见下方「缓存命中率区间」；未设置视为关闭 |
+| `cacheHitRange` | 无 | 命中率区间（百分比），如 `{"minPct": 70, "maxPct": 90}`，要求 `0 ≤ minPct ≤ maxPct ≤ 100` |
 | `traceEnabled` | `true` | 是否写入 `traces.db` |
 | `traceRetentionDays` | `7` | trace 保留天数 |
 | `usageLogRetentionDays` | `31` | `usage_log.*.jsonl` 保留天数 |
@@ -829,6 +831,31 @@ KV cache 命中或推算 Kiro 积分折扣。Redis 远端存储共享的是计�
 user 消息派生隔离种子；缺少会话标识本身不会再导致跳过估算。仍需请求带有有效的
 `cache_control` 断点，并在 TTL 内重复使用可匹配的前缀，才有机会记为命中；首次请求
 读缓存为 0 属于正常现象。持续为 0 时，可结合下方 miss 原因排查。
+
+### 缓存命中率区间
+
+NewAPI 等下游只看上报的 `input` / `cache_creation` / `cache_read` 拆分，再乘以缓存倍率
+（Claude 默认读 0.1x、写 1.25x）计费。命中率区间用来直接控制这个拆分，默认关闭：
+
+- 只在本地估算本来就有命中（`cache_read > 0`）时套用：每个请求在 `[minPct, maxPct]` 内随机取一次
+  命中率 h，上报 `cache_read = round(total × h)`；`cache_creation` 不超过估算值，其余计入
+  `input_tokens`（至少为 1），三项相加仍等于 total。
+- 首轮、无断点、条目已过期的请求保持原样；计量模拟关闭时不生效；上游返回真实
+  `metadataEvent.tokenUsage` 时照常透传，不受区间影响。
+- 区间是**替换**而不是钳制：估算命中率高于区间时也会被调低。
+- 全局设置在 Admin UI「设置 → Prompt Cache」或 `config.json`：
+
+  ```json
+  {"cacheHitRangeEnabled": true, "cacheHitRange": {"minPct": 70, "maxPct": 90}}
+  ```
+
+  开关与区间分开存，关掉开关后区间保留。`PUT /api/admin/config/cache-metering` 传
+  `hitRangeEnabled` / `hitRange` 可运行时修改，立即生效并写回 `config.json`。
+- 客户端 Key 可单独覆盖 `cacheHit`：`{"mode":"inherit"}`（默认，跟随全局）、`{"mode":"off"}`
+  （不套用）、`{"mode":"custom","minPct":60,"maxPct":80}`（用自己的区间，全局关闭时也生效）。
+- 被调整的请求在请求日志里标为「区间调整」（`usageSource = adjusted`）。用量日志、命中率统计和
+  Key 累计用量记录的都是调整后的值。客户端 Key 的积分 / 次数额度不受影响，积分仍按上游
+  `meteringEvent` 原始值累计。
 
 ### Prompt cache 计量容量选型
 
