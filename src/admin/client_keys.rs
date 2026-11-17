@@ -99,6 +99,10 @@ pub enum KeyAuth {
 /// `by_key` 仅用于判重；鉴权扫描 `entries` 并做常量时间比较。
 pub struct ClientKeyManager {
     inner: RwLock<Inner>,
+    /// 非「跟随全局」的命中率区间覆盖（`entries` 的派生索引）。请求路径只读这里，
+    /// 不和 `inner` 抢锁 —— `record_usage` 会在持有 `inner` 写锁时同步写盘。
+    /// 只在持有 `inner` 写锁时更新，锁顺序固定为 inner → cache_hit_index。
+    cache_hit_index: RwLock<HashMap<u64, CacheHitOverride>>,
     path: Option<PathBuf>,
 }
 
@@ -106,6 +110,16 @@ struct Inner {
     entries: HashMap<u64, ClientKey>,
     by_key: HashMap<String, u64>,
     next_id: u64,
+}
+
+impl Inner {
+    fn cache_hit_index(&self) -> HashMap<u64, CacheHitOverride> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| !e.cache_hit.is_inherit())
+            .map(|(id, e)| (*id, e.cache_hit))
+            .collect()
+    }
 }
 
 impl ClientKeyManager {
@@ -116,8 +130,14 @@ impl ClientKeyManager {
                 by_key: HashMap::new(),
                 next_id: 1,
             }),
+            cache_hit_index: RwLock::new(HashMap::new()),
             path: None,
         }
+    }
+
+    /// 按 `entries` 重建命中率覆盖索引。调用方须持有 `inner` 写锁。
+    fn refresh_cache_hit_index(&self, inner: &Inner) {
+        *self.cache_hit_index.write() = inner.cache_hit_index();
     }
 
     /// 从文件加载（不存在时返回空管理器）
@@ -143,12 +163,14 @@ impl ClientKeyManager {
             by_id.insert(ck.id, ck);
         }
 
+        let inner = Inner {
+            entries: by_id,
+            by_key,
+            next_id: max_id + 1,
+        };
         Ok(Self {
-            inner: RwLock::new(Inner {
-                entries: by_id,
-                by_key,
-                next_id: max_id + 1,
-            }),
+            cache_hit_index: RwLock::new(inner.cache_hit_index()),
+            inner: RwLock::new(inner),
             path: Some(path),
         })
     }
@@ -303,6 +325,8 @@ impl ClientKeyManager {
         inner.by_key = by_key;
 
         if changed {
+            // 冲突条目可能已被删除，索引随之重建
+            self.refresh_cache_hit_index(&inner);
             self.save_locked(&inner);
         }
     }
@@ -321,6 +345,7 @@ impl ClientKeyManager {
             None => false,
         };
         if removed {
+            self.cache_hit_index.write().remove(&id);
             self.save_locked(&inner);
         }
         removed
@@ -341,6 +366,7 @@ impl ClientKeyManager {
         updated
     }
 
+    #[allow(dead_code)] // 保留的便捷接口（测试大量使用），生产路径已切换到 update_meta_with_cache_hit
     pub fn update_meta(
         &self,
         id: u64,
@@ -348,6 +374,20 @@ impl ClientKeyManager {
         description: Option<Option<String>>,
         group: Option<Option<String>>,
         billing: Option<(BillingMode, Option<u64>)>,
+    ) -> bool {
+        self.update_meta_with_cache_hit(id, name, description, group, billing, None)
+    }
+
+    /// 同 [`Self::update_meta`]，并可一起修改缓存命中率区间覆盖（`None` 表示不改）。
+    /// 一次加锁、一次落盘。调用方负责先校验 `Custom` 区间。返回 `false` 表示 Key 不存在。
+    pub fn update_meta_with_cache_hit(
+        &self,
+        id: u64,
+        name: Option<String>,
+        description: Option<Option<String>>,
+        group: Option<Option<String>>,
+        billing: Option<(BillingMode, Option<u64>)>,
+        cache_hit: Option<CacheHitOverride>,
     ) -> bool {
         let mut inner = self.inner.write();
         let updated = match inner.entries.get_mut(&id) {
@@ -365,28 +405,22 @@ impl ClientKeyManager {
                     e.billing_mode = mode;
                     e.max_calls = max_calls;
                 }
+                if let Some(value) = cache_hit {
+                    e.cache_hit = value;
+                }
                 true
             }
             None => false,
         };
         if updated {
-            self.save_locked(&inner);
-        }
-        updated
-    }
-
-    /// 设置单个 Key 的缓存命中率区间覆盖。调用方负责先校验 `Custom` 区间。
-    /// 返回 `false` 表示 Key 不存在。
-    pub fn set_cache_hit_override(&self, id: u64, value: CacheHitOverride) -> bool {
-        let mut inner = self.inner.write();
-        let updated = match inner.entries.get_mut(&id) {
-            Some(e) => {
-                e.cache_hit = value;
-                true
+            if let Some(value) = cache_hit {
+                let mut index = self.cache_hit_index.write();
+                if value.is_inherit() {
+                    index.remove(&id);
+                } else {
+                    index.insert(id, value);
+                }
             }
-            None => false,
-        };
-        if updated {
             self.save_locked(&inner);
         }
         updated
@@ -624,13 +658,13 @@ impl ClientKeyManager {
 }
 
 impl KeyCachePolicy for ClientKeyManager {
-    /// 只拿读锁、返回 Copy 值，不跨 await 持锁。Key 不存在时视为跟随全局。
+    /// 只读派生索引，不碰 `inner` 锁；返回 Copy 值，不跨 await 持锁。
+    /// 未出现在索引里（跟随全局或 Key 不存在）时视为跟随全局。
     fn cache_hit_override(&self, key_id: u64) -> CacheHitOverride {
-        self.inner
+        self.cache_hit_index
             .read()
-            .entries
             .get(&key_id)
-            .map(|e| e.cache_hit)
+            .copied()
             .unwrap_or_default()
     }
 }
@@ -1136,8 +1170,15 @@ mod tests {
             min_pct: 60.0,
             max_pct: 80.0,
         });
-        assert!(manager.set_cache_hit_override(entry.id, custom));
-        assert!(!manager.set_cache_hit_override(entry.id + 100, CacheHitOverride::Off));
+        assert!(manager.update_meta_with_cache_hit(entry.id, None, None, None, None, Some(custom)));
+        assert!(!manager.update_meta_with_cache_hit(
+            entry.id + 100,
+            None,
+            None,
+            None,
+            None,
+            Some(CacheHitOverride::Off)
+        ));
         assert_eq!(manager.cache_hit_override(entry.id), custom);
         assert_eq!(
             manager.cache_hit_override(entry.id + 100),
@@ -1159,6 +1200,58 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("cacheHit");
         let restored: ClientKey = serde_json::from_value(legacy).unwrap();
         assert_eq!(restored.cache_hit, CacheHitOverride::Inherit);
+    }
+
+    /// 派生索引与 entries 保持一致：改回跟随全局、删除、系统 Key 同步删冲突条目。
+    #[test]
+    fn cache_hit_index_tracks_entries() {
+        let manager = ClientKeyManager::new();
+        let a = manager.create("a".into(), None, None);
+        let b = manager.create("b".into(), None, None);
+        for id in [a.id, b.id] {
+            assert!(manager.update_meta_with_cache_hit(
+                id,
+                None,
+                None,
+                None,
+                None,
+                Some(CacheHitOverride::Off)
+            ));
+        }
+        assert_eq!(manager.cache_hit_index.read().len(), 2);
+
+        // 只改名称不动覆盖设置
+        assert!(manager.update_meta(a.id, Some("renamed".into()), None, None, None));
+        assert_eq!(manager.cache_hit_override(a.id), CacheHitOverride::Off);
+
+        // 改回跟随全局：移出索引
+        assert!(manager.update_meta_with_cache_hit(
+            a.id,
+            None,
+            None,
+            None,
+            None,
+            Some(CacheHitOverride::Inherit)
+        ));
+        assert!(!manager.cache_hit_index.read().contains_key(&a.id));
+
+        // 删除：移出索引
+        assert!(manager.delete(b.id));
+        assert!(manager.cache_hit_index.read().is_empty());
+
+        // 系统 Key 同步时删掉明文冲突的条目，索引随之重建
+        let c = manager.create("c".into(), None, None);
+        assert!(manager.update_meta_with_cache_hit(
+            c.id,
+            None,
+            None,
+            None,
+            None,
+            Some(CacheHitOverride::Off)
+        ));
+        manager.sync_system_key("system".into(), None, c.key.clone());
+        assert!(manager.list().iter().all(|k| k.id != c.id));
+        assert_eq!(manager.cache_hit_override(c.id), CacheHitOverride::Inherit);
     }
 
     #[test]

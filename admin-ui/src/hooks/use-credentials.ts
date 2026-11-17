@@ -451,7 +451,9 @@ export function useSetCacheMeteringConfig() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: setCacheMeteringConfig,
-    onSuccess: () => {
+    onSuccess: (data) => {
+      // 先用响应里的最新值更新缓存，不必等重新拉取
+      queryClient.setQueryData(['cacheMeteringConfig'], data)
       queryClient.invalidateQueries({ queryKey: ['cacheMeteringConfig'] })
     },
   })

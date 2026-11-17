@@ -5766,6 +5766,12 @@ mod tests {
             "分摊必须发生在扣减之后，三份之和等于修正后的 total"
         );
         assert_eq!(ctx.resolved_output_tokens(), 9);
+
+        // 套用命中率区间：read = round(71 × 0.5) = 36，剩 35；
+        // creation 保持估算的 18，其余 17 计入 input。多次调用结果一致。
+        ctx.cache_usage.hit_ratio = Some(0.5);
+        assert_eq!(ctx.resolved_usage(), (17, 18, 36));
+        assert_eq!(ctx.resolved_usage(), ctx.resolved_usage());
     }
 
     #[test]

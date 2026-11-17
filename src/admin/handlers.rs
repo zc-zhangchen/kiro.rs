@@ -1304,21 +1304,17 @@ pub async fn create_client_key(
             .map(|g| g.trim().to_string())
             .filter(|g| !g.is_empty()),
     );
-    // 创建后若指定了上限则应用
-    state.client_keys.update_meta(
+    // 创建后若指定了上限 / 命中率区间覆盖则应用（同一次写入）
+    state.client_keys.update_meta_with_cache_hit(
         entry.id,
         None,
         None,
         None,
         Some((payload.billing_mode, payload.max_calls)),
+        Some(payload.cache_hit).filter(|v| !v.is_inherit()),
     );
     if let Some(v) = payload.max_credits {
         state.client_keys.set_max_credits(entry.id, Some(v));
-    }
-    if !payload.cache_hit.is_inherit() {
-        state
-            .client_keys
-            .set_cache_hit_override(entry.id, payload.cache_hit);
     }
     Json(CreateClientKeyResponse {
         id: entry.id,
@@ -1429,19 +1425,14 @@ pub async fn update_client_key(
             Some(t.to_string())
         }
     });
-    if state
-        .client_keys
-        .update_meta(
-            id,
-            payload.name,
-            description,
-            group,
-            payload.billing_mode.map(|mode| (mode, payload.max_calls)),
-        )
-    {
-        if let Some(cache_hit) = payload.cache_hit {
-            state.client_keys.set_cache_hit_override(id, cache_hit);
-        }
+    if state.client_keys.update_meta_with_cache_hit(
+        id,
+        payload.name,
+        description,
+        group,
+        payload.billing_mode.map(|mode| (mode, payload.max_calls)),
+        payload.cache_hit,
+    ) {
         Json(SuccessResponse::new(format!("Key #{} 已更新", id))).into_response()
     } else {
         (

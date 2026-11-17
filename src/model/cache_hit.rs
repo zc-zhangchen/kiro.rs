@@ -43,10 +43,52 @@ impl CacheHitRange {
         })
     }
 
-    /// 在区间内均匀取一个命中率，返回 `[0, 1]` 的小数。调用方应先 [`Self::sanitized`]。
+    /// 在闭区间 `[min_pct, max_pct]` 内均匀取一个命中率，返回 `[0, 1]` 的小数。
+    /// 调用方应先 [`Self::sanitized`]。
     pub fn sample_ratio(&self) -> f64 {
-        let pct = self.min_pct + (self.max_pct - self.min_pct) * fastrand::f64();
+        // fastrand::f64() 是 [0, 1) 半开区间，取不到 max；改用含两端的整数步长。
+        const STEPS: u32 = 1_000_000;
+        self.ratio_at(f64::from(fastrand::u32(0..=STEPS)) / f64::from(STEPS))
+    }
+
+    /// 区间内位置 `t ∈ [0, 1]` 对应的命中率（`[0, 1]` 小数）。
+    fn ratio_at(&self, t: f64) -> f64 {
+        let pct = self.min_pct + (self.max_pct - self.min_pct) * t;
         (pct / 100.0).clamp(0.0, 1.0)
+    }
+}
+
+/// 区间的部分更新：只改提供的边界，未提供的沿用当前值。由服务端合并，
+/// 避免客户端拿着过期的另一边界整体覆盖。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheHitRangePatch {
+    #[serde(default)]
+    pub min_pct: Option<f64>,
+    #[serde(default)]
+    pub max_pct: Option<f64>,
+}
+
+impl CacheHitRangePatch {
+    /// 合并到当前区间并校验。当前没有区间时必须同时提供两个边界。
+    pub fn merge(self, current: Option<CacheHitRange>) -> Result<CacheHitRange, String> {
+        let min_pct = self.min_pct.or(current.map(|r| r.min_pct));
+        let max_pct = self.max_pct.or(current.map(|r| r.max_pct));
+        let (Some(min_pct), Some(max_pct)) = (min_pct, max_pct) else {
+            return Err("尚未设置区间时需同时提供 minPct 和 maxPct".to_string());
+        };
+        let range = CacheHitRange { min_pct, max_pct };
+        range.validate()?;
+        Ok(range)
+    }
+}
+
+impl From<CacheHitRange> for CacheHitRangePatch {
+    fn from(range: CacheHitRange) -> Self {
+        Self {
+            min_pct: Some(range.min_pct),
+            max_pct: Some(range.max_pct),
+        }
     }
 }
 
@@ -133,6 +175,45 @@ mod tests {
             assert!((0.7..=0.9).contains(&h), "h={h}");
         }
         assert_eq!(range(85.0, 85.0).sample_ratio(), 0.85);
+    }
+
+    #[test]
+    fn ratio_at_covers_both_ends() {
+        let r = range(70.0, 90.0);
+        assert_eq!(r.ratio_at(0.0), 0.7);
+        assert_eq!(r.ratio_at(1.0), 0.9, "闭区间：max 本身可取到");
+        assert_eq!(range(0.0, 100.0).ratio_at(1.0), 1.0);
+    }
+
+    #[test]
+    fn patch_merges_with_current_range() {
+        let current = Some(range(70.0, 90.0));
+        let only_min = CacheHitRangePatch {
+            min_pct: Some(60.0),
+            max_pct: None,
+        };
+        let only_max = CacheHitRangePatch {
+            min_pct: None,
+            max_pct: Some(95.0),
+        };
+        assert_eq!(only_min.merge(current), Ok(range(60.0, 90.0)));
+        assert_eq!(only_max.merge(current), Ok(range(70.0, 95.0)));
+        assert_eq!(
+            CacheHitRangePatch::default().merge(current),
+            Ok(range(70.0, 90.0))
+        );
+        // 当前没有区间：必须两个边界都给
+        assert!(only_min.merge(None).is_err());
+        assert_eq!(
+            CacheHitRangePatch::from(range(50.0, 60.0)).merge(None),
+            Ok(range(50.0, 60.0))
+        );
+        // 合并后的区间仍要校验
+        let too_high = CacheHitRangePatch {
+            min_pct: Some(95.0),
+            max_pct: None,
+        };
+        assert!(too_high.merge(current).is_err());
     }
 
     #[test]

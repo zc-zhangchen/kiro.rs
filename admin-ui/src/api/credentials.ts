@@ -709,6 +709,13 @@ export interface CacheMeteringConfig {
   hitRange?: CacheHitRange | null
 }
 
+/** 计量配置的部分更新；hitRange 只需带要改的边界，由服务端与当前值合并 */
+export interface CacheMeteringConfigPatch {
+  enabled?: boolean
+  hitRangeEnabled?: boolean
+  hitRange?: Partial<CacheHitRange>
+}
+
 /** 会话粘性路由配置 + 运行时统计 */
 export interface SessionAffinityConfig {
   enabled: boolean
@@ -740,7 +747,7 @@ export async function getCacheMeteringConfig(): Promise<CacheMeteringConfig> {
 
 // 切换 prompt cache 计量模拟开关
 export async function setCacheMeteringConfig(
-  patch: Partial<CacheMeteringConfig>,
+  patch: CacheMeteringConfigPatch,
 ): Promise<CacheMeteringConfig> {
   const { data } = await api.put<CacheMeteringConfig>('/config/cache-metering', patch)
   return data

@@ -618,28 +618,31 @@ export function ClientKeysPage() {
       {
         id: 'name',
         header: '名称',
-        cell: (k) => (
-          <div className="min-w-0 max-w-[240px]">
-            <div className="flex items-center gap-1.5">
-              <span className="truncate font-medium text-foreground">{k.name}</span>
-              {k.isSystem && (
-                <Badge variant="secondary" title="由 config.json apiKey 同步，不可删除、可轮换">
-                  系统
-                </Badge>
-              )}
-              {describeCacheHitOverride(k.cacheHit) && (
-                <Badge variant="outline" title="该 Key 覆盖了全局缓存命中率区间设置">
-                  {describeCacheHitOverride(k.cacheHit)}
-                </Badge>
+        cell: (k) => {
+          const cacheHitLabel = describeCacheHitOverride(k.cacheHit)
+          return (
+            <div className="min-w-0 max-w-[240px]">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate font-medium text-foreground">{k.name}</span>
+                {k.isSystem && (
+                  <Badge variant="secondary" title="由 config.json apiKey 同步，不可删除、可轮换">
+                    系统
+                  </Badge>
+                )}
+                {cacheHitLabel && (
+                  <Badge variant="outline" title="该 Key 覆盖了全局缓存命中率区间设置">
+                    {cacheHitLabel}
+                  </Badge>
+                )}
+              </div>
+              {k.description && (
+                <div className="truncate text-[11px] text-muted-foreground">
+                  {k.description}
+                </div>
               )}
             </div>
-            {k.description && (
-              <div className="truncate text-[11px] text-muted-foreground">
-                {k.description}
-              </div>
-            )}
-          </div>
-        ),
+          )
+        },
       },
       {
         id: 'key',

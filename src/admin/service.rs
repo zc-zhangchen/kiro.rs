@@ -332,6 +332,8 @@ pub struct AdminService {
     /// 自定义响应头管理器（热重载）
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
     custom_headers_update_lock: Mutex<()>,
+    /// 串行化 prompt cache 计量配置的「读当前值 → 合并 → 落盘 → 生效」
+    cache_metering_update_lock: Mutex<()>,
     quota_alerts: Result<Arc<QuotaAlerts>, String>,
 }
 
@@ -688,6 +690,7 @@ impl AdminService {
             cache_meter: None,
             custom_headers: None,
             custom_headers_update_lock: Mutex::new(()),
+            cache_metering_update_lock: Mutex::new(()),
             quota_alerts: Err("额度告警服务尚未初始化".into()),
         };
 
@@ -833,8 +836,12 @@ impl AdminService {
 
     /// 更新 prompt cache 计量模拟配置：改运行时值 + 持久化到 config.json。
     ///
-    /// 至少提供 `enabled` / `hitRangeEnabled` / `hitRange` 之一。先校验全部字段，
-    /// 校验通过后才改运行时，并在一次 `update_config_file` 里写完，避免只生效一半。
+    /// 至少提供 `enabled` / `hitRangeEnabled` / `hitRange` 之一。`hitRange` 是部分更新，
+    /// 只改提供的边界，在服务端与当前值合并。
+    ///
+    /// 整个「读当前值 → 合并校验 → 落盘 → 改运行时」串行执行，避免并发 PUT 互相覆盖；
+    /// 先落盘再改运行时，落盘失败时整体返回错误、运行时保持原样，不会出现
+    /// 「页面显示已保存、重启后丢失」。
     pub fn set_cache_metering_config(
         &self,
         req: SetCacheMeteringConfigRequest,
@@ -844,22 +851,39 @@ impl AdminService {
                 "请至少提供 enabled、hitRangeEnabled 或 hitRange 字段".to_string(),
             ));
         }
-        if let Some(range) = &req.hit_range {
-            range.validate().map_err(|msg| {
-                AdminServiceError::InvalidCredential(format!("hitRange 无效：{msg}"))
-            })?;
-        }
 
-        // 合并出更新后的区间设置；开关打开时必须有区间可用。
+        let _update_guard = self.cache_metering_update_lock.lock();
         let current = self.get_cache_metering_config();
+        let hit_range = match req.hit_range {
+            Some(patch) => Some(patch.merge(current.hit_range).map_err(|msg| {
+                AdminServiceError::InvalidCredential(format!("hitRange 无效：{msg}"))
+            })?),
+            None => current.hit_range,
+        };
         let hit_range_enabled = req.hit_range_enabled.unwrap_or(current.hit_range_enabled);
-        let hit_range = req.hit_range.or(current.hit_range);
-        if hit_range_enabled && hit_range.is_none() {
+        let hit_range_changed = req.hit_range_enabled.is_some() || req.hit_range.is_some();
+        // 只在本次请求涉及区间时检查：手改出来的「开着但没区间」不应挡住其它字段的修改。
+        if hit_range_changed && hit_range_enabled && hit_range.is_none() {
             return Err(AdminServiceError::InvalidCredential(
                 "开启命中率区间前请先设置 hitRange".to_string(),
             ));
         }
-        let hit_range_changed = req.hit_range_enabled.is_some() || req.hit_range.is_some();
+
+        self.token_manager
+            .update_config_file(|config| {
+                if let Some(enabled) = req.enabled {
+                    config.cache_metering_enabled = Some(enabled);
+                }
+                if hit_range_changed {
+                    config.cache_hit_range_enabled = Some(hit_range_enabled);
+                    config.cache_hit_range = hit_range;
+                }
+            })
+            .map_err(|e| {
+                AdminServiceError::InternalError(format!(
+                    "持久化 prompt cache 计量配置失败，未生效: {e}"
+                ))
+            })?;
 
         if let Some(meter) = &self.cache_meter {
             if let Some(enabled) = req.enabled {
@@ -868,17 +892,6 @@ impl AdminService {
             if hit_range_changed {
                 meter.set_hit_range(hit_range_enabled, hit_range);
             }
-        }
-        if let Err(e) = self.token_manager.update_config_file(|config| {
-            if let Some(enabled) = req.enabled {
-                config.cache_metering_enabled = Some(enabled);
-            }
-            if hit_range_changed {
-                config.cache_hit_range_enabled = Some(hit_range_enabled);
-                config.cache_hit_range = hit_range;
-            }
-        }) {
-            tracing::warn!("持久化 prompt cache 计量配置失败: {}", e);
         }
 
         Ok(self.get_cache_metering_config())
@@ -5620,6 +5633,7 @@ mod balance_refresher_tests {
 mod cache_metering_config_tests {
     use super::*;
     use crate::anthropic::cache_metering::CacheMeter;
+    use crate::model::cache_hit::CacheHitRangePatch;
 
     fn service_with(config: Config) -> AdminService {
         let manager =
@@ -5743,7 +5757,7 @@ mod cache_metering_config_tests {
         let resp = service
             .set_cache_metering_config(SetCacheMeteringConfigRequest {
                 hit_range_enabled: Some(true),
-                hit_range: Some(range),
+                hit_range: Some(range.into()),
                 ..Default::default()
             })
             .expect("PUT 应成功");
@@ -5811,15 +5825,150 @@ mod cache_metering_config_tests {
             let result = service.set_cache_metering_config(SetCacheMeteringConfigRequest {
                 enabled: Some(false),
                 hit_range_enabled: Some(true),
-                hit_range: Some(CacheHitRange {
-                    min_pct: min,
-                    max_pct: max,
-                }),
+                hit_range: Some(
+                    CacheHitRange {
+                        min_pct: min,
+                        max_pct: max,
+                    }
+                    .into(),
+                ),
             });
             assert!(result.is_err(), "[{min}, {max}] 应被拒绝");
         }
+        // 尚未设置区间时只给一个边界
+        assert!(
+            service
+                .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                    hit_range: Some(CacheHitRangePatch {
+                        min_pct: Some(60.0),
+                        max_pct: None,
+                    }),
+                    ..Default::default()
+                })
+                .is_err(),
+            "首次设置需同时提供两个边界"
+        );
         assert!(meter.is_enabled(), "校验失败不得改动 enabled");
         assert_eq!(meter.hit_range(), (false, None));
+    }
+
+    /// 区间是部分更新：先后只改 min、只改 max，两次修改都要保留。
+    #[tokio::test]
+    async fn put_hit_range_patch_keeps_the_other_bound() {
+        use crate::model::cache_hit::CacheHitRange;
+
+        let meter = Arc::new(CacheMeter::new(None));
+        let service = service_with(Config::default()).with_cache_meter(meter.clone());
+        service
+            .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                hit_range_enabled: Some(true),
+                hit_range: Some(
+                    CacheHitRange {
+                        min_pct: 70.0,
+                        max_pct: 90.0,
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+
+        for (patch, expected) in [
+            (
+                CacheHitRangePatch {
+                    min_pct: Some(60.0),
+                    max_pct: None,
+                },
+                (60.0, 90.0),
+            ),
+            (
+                CacheHitRangePatch {
+                    min_pct: None,
+                    max_pct: Some(95.0),
+                },
+                (60.0, 95.0),
+            ),
+        ] {
+            let resp = service
+                .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                    hit_range: Some(patch),
+                    ..Default::default()
+                })
+                .unwrap();
+            let range = resp.hit_range.unwrap();
+            assert_eq!((range.min_pct, range.max_pct), expected);
+        }
+        assert!(meter.hit_range().0, "只改区间时开关保持开启");
+
+        // 合并后越界（min 99 > max 95）整体拒绝，运行时不变
+        assert!(
+            service
+                .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                    hit_range: Some(CacheHitRangePatch {
+                        min_pct: Some(99.0),
+                        max_pct: None,
+                    }),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert_eq!(
+            meter.hit_range(),
+            (
+                true,
+                Some(CacheHitRange {
+                    min_pct: 60.0,
+                    max_pct: 95.0
+                })
+            )
+        );
+    }
+
+    /// 手改出「开着但没区间」时，不涉及区间的修改（如计量开关）仍能保存。
+    #[tokio::test]
+    async fn put_enabled_works_when_hit_range_enabled_without_range() {
+        let mut config = Config::default();
+        config.cache_hit_range_enabled = Some(true);
+        let meter = Arc::new(CacheMeter::new(None).with_hit_range(true, None));
+        let service = service_with(config).with_cache_meter(meter.clone());
+
+        let resp = service
+            .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .expect("不涉及区间的修改不应被拒绝");
+        assert!(!resp.enabled);
+        assert!(!meter.is_enabled());
+        assert_eq!(meter.hit_range(), (true, None), "区间状态不受影响");
+    }
+
+    /// 落盘失败时整体返回错误，运行时保持原样。
+    #[tokio::test]
+    async fn put_rolls_back_when_persist_fails() {
+        use crate::model::cache_hit::CacheHitRange;
+
+        // 父目录不存在：Config::load 回落默认值，保存时写文件失败
+        let path = std::env::temp_dir()
+            .join(format!("missing-dir-{}", uuid::Uuid::new_v4()))
+            .join("config.json");
+        let meter = Arc::new(CacheMeter::new(None));
+        let service = service_with(Config::load(&path).unwrap()).with_cache_meter(meter.clone());
+
+        let result = service.set_cache_metering_config(SetCacheMeteringConfigRequest {
+            enabled: Some(false),
+            hit_range_enabled: Some(true),
+            hit_range: Some(
+                CacheHitRange {
+                    min_pct: 60.0,
+                    max_pct: 80.0,
+                }
+                .into(),
+            ),
+        });
+        assert!(result.is_err(), "落盘失败必须报错");
+        assert!(meter.is_enabled(), "落盘失败不得改动 enabled");
+        assert_eq!(meter.hit_range(), (false, None), "落盘失败不得改动区间");
     }
 
     #[tokio::test]

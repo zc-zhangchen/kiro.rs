@@ -860,8 +860,9 @@ pub struct SetCacheMeteringConfigRequest {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub hit_range_enabled: Option<bool>,
+    /// 区间部分更新：只改提供的边界；当前未设置区间时需同时提供两个边界
     #[serde(default)]
-    pub hit_range: Option<crate::model::cache_hit::CacheHitRange>,
+    pub hit_range: Option<crate::model::cache_hit::CacheHitRangePatch>,
 }
 
 /// 会话粘性路由配置 + 运行时统计响应。

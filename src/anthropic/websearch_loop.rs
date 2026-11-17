@@ -3315,6 +3315,19 @@ mod tests {
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(source, UsageSource::Simulated);
         assert_eq!(usage.total_input_tokens(), 100);
+
+        // 套用命中率区间：read = round(100 × 0.9) = 90，剩 10；
+        // creation 估算 20 封顶为 10 − 1 = 9，input 留 1；来源标为 adjusted。
+        let adjusted = CacheUsage {
+            hit_ratio: Some(0.9),
+            ..cache_usage
+        };
+        let (usage, source) = round.resolved_token_usage(999, adjusted);
+        assert_eq!(usage.cache_read_input_tokens, 90);
+        assert_eq!(usage.cache_write_input_tokens, 9);
+        assert_eq!(usage.uncached_input_tokens, 1);
+        assert_eq!(usage.total_input_tokens(), 100);
+        assert_eq!(source, UsageSource::Adjusted);
     }
 
     #[test]

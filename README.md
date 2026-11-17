@@ -850,7 +850,9 @@ NewAPI 等下游只看上报的 `input` / `cache_creation` / `cache_read` 拆分
   ```
 
   开关与区间分开存，关掉开关后区间保留。`PUT /api/admin/config/cache-metering` 传
-  `hitRangeEnabled` / `hitRange` 可运行时修改，立即生效并写回 `config.json`。
+  `hitRangeEnabled` / `hitRange` 可运行时修改，写回 `config.json` 成功后才生效（写入失败返回错误、
+  运行时不变）。`hitRange` 可以只带要改的边界（如 `{"maxPct": 95}`），由服务端与当前值合并；
+  尚未设置过区间时需同时提供两个边界。
 - 客户端 Key 可单独覆盖 `cacheHit`：`{"mode":"inherit"}`（默认，跟随全局）、`{"mode":"off"}`
   （不套用）、`{"mode":"custom","minPct":60,"maxPct":80}`（用自己的区间，全局关闭时也生效）。
 - 被调整的请求在请求日志里标为「区间调整」（`usageSource = adjusted`）。用量日志、命中率统计和
