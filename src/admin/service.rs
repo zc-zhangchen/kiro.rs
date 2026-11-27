@@ -41,7 +41,8 @@ use super::error::AdminServiceError;
 use super::quota_alerts::{BalanceRound, BalanceSample, QuotaAlerts};
 use super::proxy_pool::{mask_proxy_url, GetUrlResult, ProxyAvailability, ProxyPoolManager};
 use super::types::{
-    AccountRpmLimitConfigResponse, AccountThrottleConfigResponse, AddCredentialRequest,
+    AccountConcurrencyLimitConfigResponse, AccountRpmLimitConfigResponse,
+    AccountThrottleConfigResponse, AddCredentialRequest,
     AddCredentialResponse, ApiDomainConfig, AssignProxyRequest, AssignRoundRobinResponse,
     AuditSuspendedRequest, AuditSuspendedResponse, AvailableModelItem, AvailableModelsResponse, BalanceResponse, BatchAddProxyRequest,
     BatchImportEvent, CacheMeteringConfigResponse, CacheMeteringStatsResponse,
@@ -53,7 +54,8 @@ use super::types::{
     ModelSelectionMode, ModelTestRequest, ModelTestResponse, PollIdcLoginResponse,
     ProxyCheckAllResponse, ProxyCheckResponse, ProxyFailoverConfigResponse, ProxyPoolEntry, ProxyPoolResponse, ProxyRotationResponse,
     QuotaExceededResult, QuotaResetRecoveryConfigResponse, SelfHealConfigResponse,
-    SessionAffinityConfigResponse, SetAccountRpmLimitConfigRequest,
+    SessionAffinityConfigResponse, SetAccountConcurrencyLimitConfigRequest,
+    SetAccountRpmLimitConfigRequest,
     SetAccountThrottleConfigRequest, SetCacheMeteringConfigRequest, SetCustomHeadersRequest, SetCustomModelsRequest,
     SetLoadBalancingModeRequest, SetLogGovernanceConfigRequest, SetModelApiRetryConfigRequest,
     SetProxyFailoverConfigRequest,
@@ -956,6 +958,9 @@ impl AdminService {
                     id: entry.id,
                     priority: entry.priority,
                     load_factor: entry.load_factor,
+                    max_concurrency: entry.max_concurrency,
+                    effective_max_concurrency: entry.effective_max_concurrency,
+                    in_flight: entry.in_flight,
                     disabled: entry.disabled,
                     failure_count: entry.failure_count,
                     total_failure_count: entry.total_failure_count,
@@ -1442,6 +1447,32 @@ impl AdminService {
     pub fn set_priority(&self, id: u64, priority: u32) -> Result<(), AdminServiceError> {
         self.token_manager
             .set_priority(id, priority)
+            .map_err(|e| self.classify_error(e, id))
+    }
+
+    /// 每个凭据当前进行中的请求数（实时，供活跃度轮询使用）
+    pub fn credential_in_flight_counts(&self) -> Vec<(u64, u32)> {
+        self.token_manager.in_flight_counts()
+    }
+
+    /// 设置单个凭据的并发上限覆盖：`None` = 跟随全局，`Some(0)` = 不限制。
+    /// 返回是否已写回凭据文件（单凭据格式或未指定凭据文件时只在当前进程生效）。
+    pub fn set_max_concurrency(
+        &self,
+        id: u64,
+        max_concurrency: Option<u32>,
+    ) -> Result<bool, AdminServiceError> {
+        if let Some(value) = max_concurrency {
+            let max = crate::kiro::token_manager::MAX_CONCURRENCY_LIMIT;
+            if value > max {
+                return Err(AdminServiceError::InvalidCredential(format!(
+                    "并发上限必须在 0..={} 内（0 表示不限制）",
+                    max
+                )));
+            }
+        }
+        self.token_manager
+            .set_max_concurrency(id, max_concurrency)
             .map_err(|e| self.classify_error(e, id))
     }
 
@@ -1978,6 +2009,13 @@ impl AdminService {
     ) -> Result<AddCredentialResponse, AdminServiceError> {
         validate_credential_metadata(&req.metadata, &self.credential_metadata_schema.lock())
             .map_err(|error| AdminServiceError::InvalidCredential(error.to_string()))?;
+        let max = crate::kiro::token_manager::MAX_CONCURRENCY_LIMIT;
+        if req.max_concurrency.is_some_and(|value| value > max) {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "maxConcurrency 必须在 0..={} 内（0 表示不限制）",
+                max
+            )));
+        }
         // 校验端点名：未指定则默认合法，指定则必须已注册
         if let Some(ref name) = req.endpoint {
             if !self.known_endpoints.contains(name) {
@@ -2052,6 +2090,7 @@ impl AdminService {
             scopes: req.scopes,
             priority: req.priority,
             load_factor: req.load_factor.max(1),
+            max_concurrency: req.max_concurrency,
             region: req.region,
             auth_region: req.auth_region,
             api_region: req.api_region,
@@ -3209,6 +3248,30 @@ impl AdminService {
             .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
 
         Ok(self.get_account_rpm_limit_config())
+    }
+
+    /// 获取单账号并发上限配置
+    pub fn get_account_concurrency_limit_config(&self) -> AccountConcurrencyLimitConfigResponse {
+        let (enabled, limit) = self.token_manager.get_account_concurrency_limit_config();
+        AccountConcurrencyLimitConfigResponse { enabled, limit }
+    }
+
+    /// 更新单账号并发上限配置（运行时生效 + 持久化 config.json，落盘失败时回滚）
+    pub fn set_account_concurrency_limit_config(
+        &self,
+        req: SetAccountConcurrencyLimitConfigRequest,
+    ) -> Result<AccountConcurrencyLimitConfigResponse, AdminServiceError> {
+        if req.enabled.is_none() && req.limit.is_none() {
+            return Err(AdminServiceError::InvalidCredential(
+                "至少提供 enabled 或 limit 一个字段".to_string(),
+            ));
+        }
+
+        self.token_manager
+            .set_account_concurrency_limit_config(req.enabled, req.limit)
+            .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
+
+        Ok(self.get_account_concurrency_limit_config())
     }
 
     /// 获取月度额度重置后自动恢复配置。
@@ -6303,5 +6366,160 @@ mod cache_metering_config_tests {
             .unwrap();
         assert_eq!(updated_mode.mode, "balanced");
         assert!(updated_mode.invert_priority);
+    }
+}
+
+#[cfg(test)]
+mod concurrency_limit_tests {
+    use super::*;
+    use axum::{
+        Json,
+        body::to_bytes,
+        extract::{Path, State},
+        http::StatusCode,
+        response::IntoResponse,
+    };
+    use serde_json::{Value, json};
+
+    /// 单凭据、无凭据文件路径：设置只在当前进程生效（persisted = false）。
+    fn admin_state() -> crate::admin::middleware::AdminState {
+        let credential = KiroCredentials {
+            id: Some(1),
+            access_token: Some("token".to_string()),
+            refresh_token: Some("refresh-token-".repeat(4)),
+            ..KiroCredentials::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), vec![credential], None, None, false).unwrap(),
+        );
+        crate::admin::middleware::AdminState::new(
+            "fixture-admin",
+            AdminService::new(manager, Vec::new()),
+            Arc::new(crate::admin::client_keys::ClientKeyManager::new()),
+            Arc::new(crate::admin::usage_stats::UsageAggregator::new()),
+            Arc::new(crate::admin::trace_db::TraceStore::open_in_memory().unwrap()),
+            Arc::new(crate::admin::groups::GroupManager::new()),
+        )
+    }
+
+    async fn body_json(response: axum::response::Response) -> Value {
+        serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
+    }
+
+    fn credential_json(state: &crate::admin::middleware::AdminState) -> Value {
+        let status = state.service.get_all_credentials();
+        serde_json::to_value(&status.credentials[0]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn credential_max_concurrency_endpoint_maps_values_and_errors() {
+        let state = admin_state();
+        let status = credential_json(&state);
+        assert!(status.get("maxConcurrency").is_none(), "跟随全局时不返回该字段");
+        assert!(status.get("effectiveMaxConcurrency").is_none(), "全局关闭时不限制");
+        assert_eq!(status["inFlight"], 0);
+
+        for (body, code, max, effective) in [
+            (json!({"maxConcurrency": 3}), StatusCode::OK, json!(3), json!(3)),
+            (json!({"maxConcurrency": 0}), StatusCode::OK, json!(0), Value::Null),
+            (json!({"maxConcurrency": null}), StatusCode::OK, Value::Null, Value::Null),
+            (json!({}), StatusCode::OK, Value::Null, Value::Null),
+        ] {
+            let response = crate::admin::handlers::set_credential_max_concurrency(
+                State(state.clone()),
+                Path(1),
+                Json(serde_json::from_value(body.clone()).unwrap()),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), code, "{body}");
+            let json = body_json(response).await;
+            assert_eq!(json["persisted"], false, "未指定凭据文件时不回写，必须如实告知");
+            assert!(
+                json["message"].as_str().unwrap().contains("未写回凭据文件"),
+                "{json}"
+            );
+            let status = credential_json(&state);
+            assert_eq!(status.get("maxConcurrency").cloned().unwrap_or(Value::Null), max, "{body}");
+            assert_eq!(
+                status.get("effectiveMaxConcurrency").cloned().unwrap_or(Value::Null),
+                effective,
+                "{body}"
+            );
+        }
+
+        let out_of_range = crate::admin::handlers::set_credential_max_concurrency(
+            State(state.clone()),
+            Path(1),
+            Json(serde_json::from_value(json!({"maxConcurrency": 10_001})).unwrap()),
+        )
+        .await
+        .into_response();
+        assert_eq!(out_of_range.status(), StatusCode::BAD_REQUEST);
+
+        let missing = crate::admin::handlers::set_credential_max_concurrency(
+            State(state),
+            Path(99),
+            Json(serde_json::from_value(json!({"maxConcurrency": 2})).unwrap()),
+        )
+        .await
+        .into_response();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn global_concurrency_config_endpoint_validates_and_applies() {
+        let state = admin_state();
+        let get = crate::admin::handlers::get_account_concurrency_limit_config(State(state.clone()))
+            .await
+            .into_response();
+        assert_eq!(body_json(get).await, json!({"enabled": false, "limit": 5}));
+
+        for (body, code) in [
+            (json!({}), StatusCode::BAD_REQUEST),
+            (json!({"limit": 0}), StatusCode::BAD_REQUEST),
+            (json!({"limit": 10_001}), StatusCode::BAD_REQUEST),
+            (json!({"enabled": true, "limit": 3}), StatusCode::OK),
+        ] {
+            let response = crate::admin::handlers::set_account_concurrency_limit_config(
+                State(state.clone()),
+                Json(serde_json::from_value(body.clone()).unwrap()),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), code, "{body}");
+        }
+        assert_eq!(
+            serde_json::to_value(state.service.get_account_concurrency_limit_config()).unwrap(),
+            json!({"enabled": true, "limit": 3})
+        );
+        // 全局开启后，跟随全局的凭据生效上限随之变化
+        assert_eq!(credential_json(&state)["effectiveMaxConcurrency"], 3);
+    }
+
+    #[tokio::test]
+    async fn credential_activity_includes_live_in_flight() {
+        let state = admin_state();
+        let response = crate::admin::handlers::stats_credential_activity(State(state))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        // 今天没有完成的请求也要返回该凭据，带上实时进行中请求数
+        assert_eq!(
+            body_json(response).await,
+            json!({"1": {"todayCalls": 0, "rpm": 0, "inFlight": 0}})
+        );
+    }
+
+    #[tokio::test]
+    async fn add_credential_rejects_out_of_range_max_concurrency() {
+        let state = admin_state();
+        let request: AddCredentialRequest = serde_json::from_value(json!({
+            "refreshToken": "another-refresh-token-".repeat(3),
+            "maxConcurrency": 10_001
+        }))
+        .unwrap();
+        let error = state.service.add_credential(request).await.unwrap_err();
+        assert!(matches!(error, AdminServiceError::InvalidCredential(_)), "{error}");
     }
 }

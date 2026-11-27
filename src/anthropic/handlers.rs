@@ -604,12 +604,20 @@ pub(super) fn map_provider_error(err: Error) -> Response {
     }
 
     if let Some(rate_limit) = err.downcast_ref::<crate::kiro::error::UpstreamRateLimitError>() {
-        let message = if rate_limit.is_local() {
-            tracing::warn!(error = %err, "本地单账号 RPM 限流（映射为 429）");
-            "Gateway per-account rate limit reached. Retry later."
-        } else {
-            tracing::warn!(error = %err, "上游限流（映射为 429）");
-            "Upstream rate limit exceeded. Retry later."
+        use crate::kiro::error::LocalRateLimit;
+        let message = match rate_limit.local_kind() {
+            Some(LocalRateLimit::Rpm) => {
+                tracing::warn!(error = %err, "本地单账号 RPM 限流（映射为 429）");
+                "Gateway per-account rate limit reached. Retry later."
+            }
+            Some(LocalRateLimit::Concurrency) => {
+                tracing::warn!(error = %err, "本地单账号并发上限（映射为 429）");
+                "Gateway per-account concurrency limit reached. Retry later."
+            }
+            None => {
+                tracing::warn!(error = %err, "上游限流（映射为 429）");
+                "Upstream rate limit exceeded. Retry later."
+            }
         };
         let mut response = (
             StatusCode::TOO_MANY_REQUESTS,

@@ -4,6 +4,7 @@ import {
   setCredentialDisabled,
   setCredentialPriority,
   setCredentialLoadFactor,
+  setCredentialMaxConcurrency,
   resetCredentialFailure,
   forceRefreshToken,
   clearThrottle,
@@ -27,6 +28,8 @@ import {
   setModelApiRetryConfig,
   getAccountRpmLimitConfig,
   setAccountRpmLimitConfig,
+  getAccountConcurrencyLimitConfig,
+  setAccountConcurrencyLimitConfig,
   getQuotaResetRecoveryConfig,
   setQuotaResetRecoveryConfig,
   getSelfHealConfig,
@@ -160,6 +163,18 @@ export function useSetLoadFactor() {
   return useMutation({
     mutationFn: ({ id, loadFactor }: { id: number; loadFactor: number }) =>
       setCredentialLoadFactor(id, loadFactor),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['credentials'] })
+    },
+  })
+}
+
+// 设置凭据并发上限：null = 跟随全局，0 = 不限制
+export function useSetMaxConcurrency() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, maxConcurrency }: { id: number; maxConcurrency: number | null }) =>
+      setCredentialMaxConcurrency(id, maxConcurrency),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
     },
@@ -378,6 +393,26 @@ export function useSetAccountRpmLimitConfig() {
     mutationFn: setAccountRpmLimitConfig,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['accountRpmLimitConfig'] })
+    },
+  })
+}
+
+// 获取单账号并发上限配置
+export function useAccountConcurrencyLimitConfig() {
+  return useQuery({
+    queryKey: ['accountConcurrencyLimitConfig'],
+    queryFn: getAccountConcurrencyLimitConfig,
+  })
+}
+
+// 更新单账号并发上限配置（凭据卡片上的生效上限随之变化，一并刷新）
+export function useSetAccountConcurrencyLimitConfig() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: setAccountConcurrencyLimitConfig,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['accountConcurrencyLimitConfig'] })
+      queryClient.invalidateQueries({ queryKey: ['credentials'] })
     },
   })
 }

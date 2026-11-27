@@ -167,6 +167,23 @@ export async function setCredentialLoadFactor(
   return data
 }
 
+export interface SetMaxConcurrencyResponse extends SuccessResponse {
+  /** 是否已写回凭据文件；false 表示只在当前进程生效，重启后失效 */
+  persisted: boolean
+}
+
+// 设置凭据并发上限：null = 跟随全局，0 = 不限制
+export async function setCredentialMaxConcurrency(
+  id: number,
+  maxConcurrency: number | null
+): Promise<SetMaxConcurrencyResponse> {
+  const { data } = await api.post<SetMaxConcurrencyResponse>(
+    `/credentials/${id}/max-concurrency`,
+    { maxConcurrency }
+  )
+  return data
+}
+
 // 重置失败计数
 export async function resetCredentialFailure(
   id: number
@@ -610,6 +627,29 @@ export async function setAccountRpmLimitConfig(
   patch: Partial<AccountRpmLimitConfig>,
 ): Promise<AccountRpmLimitConfig> {
   const { data } = await api.put<AccountRpmLimitConfig>('/config/account-rpm-limit', patch)
+  return data
+}
+
+export interface AccountConcurrencyLimitConfig {
+  enabled: boolean
+  /** 未单独设置的凭据使用的默认并发上限 */
+  limit: number
+}
+
+// 获取单账号并发上限配置
+export async function getAccountConcurrencyLimitConfig(): Promise<AccountConcurrencyLimitConfig> {
+  const { data } = await api.get<AccountConcurrencyLimitConfig>('/config/account-concurrency-limit')
+  return data
+}
+
+// 更新单账号并发上限配置
+export async function setAccountConcurrencyLimitConfig(
+  patch: Partial<AccountConcurrencyLimitConfig>,
+): Promise<AccountConcurrencyLimitConfig> {
+  const { data } = await api.put<AccountConcurrencyLimitConfig>(
+    '/config/account-concurrency-limit',
+    patch,
+  )
   return data
 }
 

@@ -15,7 +15,9 @@ use super::{
         check_proxy, check_rate_limit, check_update, clear_throttle, complete_social_login,
         complete_social_relogin, create_client_key, create_group, delete_client_key,
         delete_credential, delete_group, delete_proxy, disable_quota_exceeded, enable_overage_all,
-        export_credentials, force_refresh_token, get_account_rpm_limit_config,
+        export_credentials, force_refresh_token, get_account_concurrency_limit_config,
+        get_account_rpm_limit_config, set_account_concurrency_limit_config,
+        set_credential_max_concurrency,
         get_account_throttle_config, get_all_credentials,
         get_credential_balance, get_credential_metadata_schema, get_credential_models,
         get_current_models, get_global_proxy, get_custom_models, get_custom_headers,
@@ -63,6 +65,7 @@ const MAX_ADMIN_BODY_SIZE: usize = 50 * 1024 * 1024;
 /// - `PUT /credentials/:id` - 更新凭据可编辑字段（email、proxy 等）
 /// - `POST /credentials/:id/disabled` - 设置凭据禁用状态
 /// - `POST /credentials/:id/priority` - 设置凭据优先级
+/// - `POST /credentials/:id/max-concurrency` - 设置凭据并发上限（null 跟随全局 / 0 不限制）
 /// - `POST /credentials/:id/reset` - 重置失败计数
 /// - `POST /credentials/:id/refresh` - 强制刷新 Token
 /// - `GET /credentials/:id/balance` - 获取凭据余额
@@ -92,6 +95,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/credentials/{id}/load-factor",
             post(set_credential_load_factor),
+        )
+        .route(
+            "/credentials/{id}/max-concurrency",
+            post(set_credential_max_concurrency),
         )
         .route("/credentials/{id}/reset", post(reset_failure_count))
         .route("/credentials/{id}/clear-throttle", post(clear_throttle))
@@ -149,6 +156,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/config/account-rpm-limit",
             get(get_account_rpm_limit_config).put(set_account_rpm_limit_config),
+        )
+        .route(
+            "/config/account-concurrency-limit",
+            get(get_account_concurrency_limit_config).put(set_account_concurrency_limit_config),
         )
         .route(
             "/config/quota-reset-recovery",

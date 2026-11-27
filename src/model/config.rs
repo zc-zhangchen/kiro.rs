@@ -268,6 +268,19 @@ pub struct Config {
     #[serde(default = "default_account_rpm_limit")]
     pub account_rpm_limit: u32,
 
+    /// 是否启用单账号并发上限（默认 false）。
+    ///
+    /// 开启后：每个凭据同时进行中的请求数（流式响应发送完毕才算结束）达到上限时，
+    /// 该凭据暂时不参与选号，请求自动切到下一个可用凭据；所有凭据都不可用时返回 429。
+    /// 与 RPM 限流各自独立判断。凭据可单独设置 `maxConcurrency` 覆盖全局值。
+    #[serde(default = "default_account_concurrency_limit_enabled")]
+    pub account_concurrency_limit_enabled: bool,
+
+    /// 单账号默认并发上限（默认 5）。仅在 `account_concurrency_limit_enabled` 为 true 时，
+    /// 作用于没有单独设置 `maxConcurrency` 的凭据。
+    #[serde(default = "default_account_concurrency_limit")]
+    pub account_concurrency_limit: u32,
+
     /// 是否识别账号封禁响应并立即禁用凭据（默认 true）。
     ///
     /// 开启后：某凭据收到的响应体命中内置封禁检测（JSON `reason` 为
@@ -534,6 +547,14 @@ fn default_account_rpm_limit() -> u32 {
     60
 }
 
+fn default_account_concurrency_limit_enabled() -> bool {
+    false
+}
+
+fn default_account_concurrency_limit() -> u32 {
+    5
+}
+
 fn default_suspended_detection_enabled() -> bool {
     true
 }
@@ -625,6 +646,8 @@ impl Default for Config {
             model_api_429_retry_enabled: default_model_api_429_retry_enabled(),
             account_rpm_limit_enabled: default_account_rpm_limit_enabled(),
             account_rpm_limit: default_account_rpm_limit(),
+            account_concurrency_limit_enabled: default_account_concurrency_limit_enabled(),
+            account_concurrency_limit: default_account_concurrency_limit(),
             suspended_detection_enabled: default_suspended_detection_enabled(),
             suspended_ban_keywords: Vec::new(),
             self_heal_enabled: default_self_heal_enabled(),
@@ -993,6 +1016,23 @@ mod tests {
         .unwrap();
         assert!(config.account_rpm_limit_enabled);
         assert_eq!(config.account_rpm_limit, 120);
+    }
+
+    #[test]
+    fn account_concurrency_limit_defaults_and_explicit_values() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert!(!config.account_concurrency_limit_enabled);
+        assert_eq!(config.account_concurrency_limit, 5);
+        let default = Config::default();
+        assert!(!default.account_concurrency_limit_enabled);
+        assert_eq!(default.account_concurrency_limit, 5);
+
+        let config: Config = serde_json::from_str(
+            r#"{"accountConcurrencyLimitEnabled": true, "accountConcurrencyLimit": 8}"#,
+        )
+        .unwrap();
+        assert!(config.account_concurrency_limit_enabled);
+        assert_eq!(config.account_concurrency_limit, 8);
     }
 
     #[test]

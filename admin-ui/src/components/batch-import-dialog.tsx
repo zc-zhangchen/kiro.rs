@@ -24,6 +24,7 @@ import type {
   CredentialType,
 } from '@/types/api'
 import { extractErrorMessage, sha256Hex, normalizeImportAuthMethod } from '@/lib/utils'
+import { normalizeImportMaxConcurrency } from '@/lib/concurrency'
 import {
   metadataFieldDefault,
   metadataFieldValues,
@@ -42,6 +43,8 @@ interface CredentialInput {
   authRegion?: string
   apiRegion?: string
   priority?: number
+  /** 并发上限覆盖：缺省 = 跟随全局，0 = 不限制 */
+  maxConcurrency?: number
   machineId?: string
   kiroApiKey?: string
   authMethod?: string
@@ -207,6 +210,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
               authMethod: 'api_key',
               kiroApiKey: apiKey,
               priority: cred.priority || 0,
+              maxConcurrency: normalizeImportMaxConcurrency(cred.maxConcurrency),
               authRegion: cred.authRegion?.trim() || cred.region?.trim() || undefined,
               apiRegion: cred.apiRegion?.trim() || undefined,
               machineId: cred.machineId?.trim() || undefined,
@@ -265,6 +269,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
               issuerUrl: cred.issuerUrl?.trim() || undefined,
               scopes: cred.scopes?.trim() || undefined,
               priority: cred.priority || 0,
+              maxConcurrency: normalizeImportMaxConcurrency(cred.maxConcurrency),
               machineId: cred.machineId?.trim() || undefined,
               endpoint: cred.endpoint?.trim() || undefined,
               email: cred.email?.trim() || undefined,

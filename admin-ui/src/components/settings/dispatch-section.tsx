@@ -16,6 +16,8 @@ import {
   useSetModelApiRetryConfig,
   useAccountRpmLimitConfig,
   useSetAccountRpmLimitConfig,
+  useAccountConcurrencyLimitConfig,
+  useSetAccountConcurrencyLimitConfig,
   useQuotaResetRecoveryConfig,
   useSetQuotaResetRecoveryConfig,
   useLoadBalancingMode,
@@ -39,6 +41,9 @@ const SECS_PER_MIN = 60
 // 与后端 SetAccountRpmLimitConfigRequest 的校验区间保持一致
 const MIN_RPM_LIMIT = 1
 const MAX_RPM_LIMIT = 100000
+// 与后端 SetAccountConcurrencyLimitConfigRequest 的校验区间保持一致
+const MIN_CONCURRENCY_LIMIT = 1
+const MAX_CONCURRENCY_LIMIT = 10000
 
 /**
  * 调度分区：凭据怎么选、失败怎么转、禁用怎么恢复。
@@ -54,6 +59,7 @@ export function DispatchSection() {
       <ApiDomainGroup />
       <RateLimitHandlingGroup />
       <RpmLimitGroup />
+      <ConcurrencyLimitGroup />
       <QuotaResetRecoveryGroup />
       <div id="dispatch-ban-detect">
         <AccountBanGroup />
@@ -247,6 +253,54 @@ function RpmLimitGroup() {
         max={MAX_RPM_LIMIT}
         unit="次/分钟"
         presets={[10, 30, 60, 120, 300]}
+        pending={saver.isSaving('limit')}
+        saved={saver.isSaved('limit')}
+        disabled={isLoading || !enabled}
+      />
+    </SettingGroup>
+  )
+}
+
+/**
+ * 单账号并发上限。
+ *
+ * 与 RPM 限流互补：RPM 管「一分钟内发起多少次」，这里管「同一时刻同时进行几个」，
+ * 长时间的流式输出主要占并发。凭据卡片上可单独覆盖。
+ */
+function ConcurrencyLimitGroup() {
+  const { data, isLoading } = useAccountConcurrencyLimitConfig()
+  const { mutate } = useSetAccountConcurrencyLimitConfig()
+  const saver = useFieldSaver(mutate, reportSaveError)
+  const enabled = data?.enabled ?? false
+  const limit = data?.limit ?? 5
+
+  return (
+    <SettingGroup
+      title="单账号并发"
+      description="限制单个账号同时进行中的请求数，流式响应发送完毕才算结束"
+    >
+      <SettingSwitch
+        label="启用并发上限"
+        hint={
+          enabled
+            ? '凭据进行中的请求数达到上限时临时跳过并切到下一个可用凭据；凭据卡片上可单独设置'
+            : '关闭时不限制（单独设置了上限的凭据仍按自己的上限）'
+        }
+        checked={enabled}
+        onChange={(next) => saver.save('enabled', { enabled: next })}
+        pending={saver.isSaving('enabled')}
+        saved={saver.isSaved('enabled')}
+        disabled={isLoading}
+      />
+      <SettingNumber
+        label="默认并发上限"
+        hint="未单独设置的凭据同时最多处理多少请求。所有凭据都不可用时请求返回 429"
+        value={limit}
+        onCommit={(n) => saver.save('limit', { limit: n })}
+        min={MIN_CONCURRENCY_LIMIT}
+        max={MAX_CONCURRENCY_LIMIT}
+        unit="个"
+        presets={[3, 5, 10, 20]}
         pending={saver.isSaving('limit')}
         saved={saver.isSaved('limit')}
         disabled={isLoading || !enabled}

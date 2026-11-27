@@ -71,6 +71,7 @@ import { ReloginDialog } from "@/components/relogin-dialog";
 import { CredentialFailuresDialog } from "@/components/credential-failures-dialog";
 import { AvailableModelsDialog } from "@/components/available-models-dialog";
 import { BalanceDialog } from "@/components/balance-dialog";
+import { CredentialConcurrency } from "@/components/credential-concurrency";
 import { getDisposition } from "@/components/console/credential-state";
 import { railBorderClass } from "@/components/console/rail";
 import { PriorityPreview } from "@/components/console/priority-preview";
@@ -958,6 +959,22 @@ function CredentialCardImpl({
           </div>
         </div>
 
+        <div className="w-16 text-center">
+          <div
+            className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/80"
+            title="当前进行中请求数 / 并发上限"
+          >
+            并发
+          </div>
+          <div className="mt-0.5 flex h-[26px] items-center justify-center">
+            <CredentialConcurrency
+              credential={credential}
+              liveInFlight={displayedActivity?.inFlight}
+              className="px-1.5 py-0.5 font-mono text-xs font-semibold"
+            />
+          </div>
+        </div>
+
         <div className="w-20 text-center">
           <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/80">
             失败
@@ -1203,7 +1220,7 @@ function CredentialCardImpl({
           </CardHeader>
 
           <CardContent className="flex flex-1 flex-col gap-2 px-4 pb-3 pt-0">
-            <div className="grid min-w-0 grid-cols-[0.85fr_1.3fr_1fr_1fr] gap-1 py-1">
+            <div className="grid min-w-0 grid-cols-[minmax(2.5rem,0.8fr)_minmax(3.75rem,0.9fr)_minmax(3.5rem,1.3fr)_minmax(2.5rem,1fr)_minmax(2.5rem,1fr)] gap-1 py-1">
               <div className="flex min-w-0 flex-col items-start gap-1">
                 <span className="text-[11px] text-muted-foreground">
                   {balanced ? "权重" : "优先级"}
@@ -1230,6 +1247,17 @@ function CredentialCardImpl({
                     <Pencil className="size-2.5 text-muted-foreground" />
                   </button>
                 )}
+              </div>
+              <div className="flex min-w-0 flex-col items-start gap-1">
+                <span className="text-[11px] text-muted-foreground">
+                  并发
+                </span>
+                <CredentialConcurrency
+                  credential={credential}
+                  liveInFlight={displayedActivity?.inFlight}
+                  disabled={preview}
+                  className="h-5 text-xs font-medium"
+                />
               </div>
               <div className="flex min-w-0 flex-col items-start gap-1">
                 <span className="text-[11px] text-muted-foreground">

@@ -477,6 +477,11 @@ pub struct KiroCredentials {
     #[serde(alias = "weight", alias = "loadFactor")]
     pub load_factor: u32,
 
+    /// 单凭据并发上限覆盖：不设置 = 跟随全局（`accountConcurrencyLimit`）；
+    /// `0` = 不限制（不受全局上限约束）；其他值 = 该凭据自己的上限（全局关闭时也生效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
+
     /// 凭据级默认 Region，作为 auth_region 和 api_region 的共同回退
     /// 未配置时分别使用 config.json 的全局 Auth / API Region
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1261,6 +1266,7 @@ mod tests {
             scopes: None,
             priority: 0,
             load_factor: 10,
+            max_concurrency: None,
             region: None,
             auth_region: None,
             api_region: None,
@@ -1541,6 +1547,7 @@ mod tests {
             scopes: None,
             priority: 0,
             load_factor: 10,
+            max_concurrency: None,
             region: Some("eu-west-1".to_string()),
             auth_region: None,
             api_region: None,
@@ -1589,6 +1596,7 @@ mod tests {
             scopes: None,
             priority: 0,
             load_factor: 10,
+            max_concurrency: None,
             region: None,
             auth_region: None,
             api_region: None,
@@ -1656,6 +1664,27 @@ mod tests {
     }
 
     #[test]
+    fn test_max_concurrency_serialization() {
+        // 跟随全局（None）时不写入文件，老数据格式不变
+        let mut creds = KiroCredentials {
+            refresh_token: Some("test".to_string()),
+            ..KiroCredentials::default()
+        };
+        assert!(!creds.to_pretty_json().unwrap().contains("maxConcurrency"));
+
+        // 0 = 不限制，必须原样往返，不能被当成缺省
+        for value in [0u32, 8] {
+            creds.max_concurrency = Some(value);
+            let json = creds.to_pretty_json().unwrap();
+            let parsed: KiroCredentials = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.max_concurrency, Some(value));
+        }
+
+        let legacy: KiroCredentials = serde_json::from_str(r#"{"refreshToken": "t"}"#).unwrap();
+        assert_eq!(legacy.max_concurrency, None);
+    }
+
+    #[test]
     fn test_multiple_credentials_with_different_regions() {
         // 测试多凭据场景下不同凭据使用各自的 region
         let json = r#"[
@@ -1720,6 +1749,7 @@ mod tests {
             scopes: None,
             priority: 3,
             load_factor: 10,
+            max_concurrency: None,
             region: Some("us-west-2".to_string()),
             auth_region: None,
             api_region: None,

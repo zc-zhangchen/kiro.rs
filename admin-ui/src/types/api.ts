@@ -102,6 +102,12 @@ export interface CredentialStatusItem {
   priority: number
   /** 负载因子（均衡模式下的调度权重，数值越大调度频次越高，默认为 10） */
   loadFactor: number
+  /** 凭据自己的并发上限设置：缺省 = 跟随全局，0 = 不限制 */
+  maxConcurrency?: number
+  /** 当前生效的并发上限；缺省 = 不限制 */
+  effectiveMaxConcurrency?: number
+  /** 当前进行中的请求数 */
+  inFlight?: number
   disabled: boolean
   failureCount: number
   /** 累计失败次数（所有失败类型，只增不减，仅手动重置归零） */
@@ -234,6 +240,8 @@ export interface AddCredentialRequest {
   priority?: number
   /** 负载因子（均衡模式下的调度权重，数值越大调度频次越高，默认为 10） */
   loadFactor?: number
+  /** 并发上限覆盖：缺省 = 跟随全局，0 = 不限制 */
+  maxConcurrency?: number
   authRegion?: string
   apiRegion?: string
   machineId?: string
@@ -664,6 +672,8 @@ export interface ModelDistribution {
 export interface CredentialActivity {
   todayCalls: number
   rpm: number
+  /** 当前进行中的请求数（实时，随活跃度 5 秒轮询；老版本后端不返回） */
+  inFlight?: number
 }
 
 export type CredentialActivityResponse = Record<string, CredentialActivity>

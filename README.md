@@ -380,6 +380,8 @@ Admin API 鉴权同样支持：
 | `loadBalancingMode` | `priority` | `priority` 或 `balanced` |
 | `accountThrottleFailover` | `true` | 账号级 429 是否冷却并切换凭据；覆盖 USER/CREDIT 请求限流和 suspicious activity |
 | `accountThrottleCooldownSecs` | `1800` | 账号级 429 限流冷却秒数 |
+| `accountRpmLimitEnabled` / `accountRpmLimit` | `false` / `60` | 单账号每分钟请求数上限（60 秒滑动窗口），见「负载均衡与故障转移」 |
+| `accountConcurrencyLimitEnabled` / `accountConcurrencyLimit` | `false` / `5` | 单账号同时进行中的请求数上限；凭据可用 `maxConcurrency` 单独覆盖 |
 | `modelApi429RetryEnabled` | `true` | 无需换号的容量类模型 API 429 是否由中转自动重试 |
 | `suspendedDetectionEnabled` | `true` | 是否识别 403 账号封禁文案（`suspended` + `locked your account`）并立即禁用该凭据、不参与自愈 |
 | `selfHealEnabled` | `true` | 全部凭据被自动禁用时是否重置失败计数并重新启用（自愈） |
@@ -1076,6 +1078,21 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - `INSUFFICIENT_MODEL_CAPACITY` 等容量类 429 不切换凭据，可配置是否在当前凭据上退避重试。
 - 400 客户端请求错误不会切换凭据。
 - 网关超时和部分不可恢复错误会快速失败，避免一次请求内无限放大重试。
+
+本地限流（均默认关闭，在「系统设置 · 调度策略」中修改，运行时生效并写回 `config.json`）：
+
+- **单账号 RPM**（`accountRpmLimitEnabled` / `accountRpmLimit`）：每个凭据 60 秒滑动窗口内最多发起多少次上游请求。
+- **单账号并发**（`accountConcurrencyLimitEnabled` / `accountConcurrencyLimit`）：每个凭据同时进行中的请求数，
+  流式响应发送完毕才算结束。凭据卡片「并发」一栏显示「当前 / 上限」，可单独设置：跟随全局、自定义上限
+  （全局关闭时也生效）、不限制。对应 `credentials.json` 的 `maxConcurrency`（缺省 = 跟随全局，`0` = 不限制），
+  Admin API 为 `POST /api/admin/credentials/{id}/max-concurrency`，全局配置为
+  `GET/PUT /api/admin/config/account-concurrency-limit`。
+- 两个限制各自独立判断：凭据任一项占满即暂时跳过，请求切到下一个可用凭据。所有可选凭据都因本地限流不可用时，
+  返回 429 和 `Retry-After`（RPM 为窗口释放时间，并发为 1 秒），请求日志中记为本地限流，不算上游 429；
+  这种情况不会触发全账号自愈。
+- `balanced` 模式优先选负载最轻的凭据：设了并发上限时按占用比例（进行中 / 上限）比较，避免上限小的账号先被
+  占满；不限制的凭据按候选中最大的上限计算容量。没有设任何并发上限时，比较进行中的请求数（与之前一致）。
+- 计数只在当前进程内，多实例部署各自计算。
 
 <a id="updates-release"></a>
 ## 在线更新和发布

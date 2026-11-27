@@ -6,6 +6,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 新增单账号并发上限（`accountConcurrencyLimitEnabled` / `accountConcurrencyLimit`，默认关闭、默认值 5）：凭据同时进行中的请求数达到上限时暂时跳过并切到其它凭据，全部不可用时返回本地 429（`Retry-After: 1`）。凭据可单独设置 `maxConcurrency`（跟随全局 / 自定义 / 不限制），凭据卡片显示「当前 / 上限」并可直接编辑；设置页「调度策略」新增「单账号并发」。与 RPM 限流各自独立判断，本地限流造成的无可用凭据不触发自愈；`balanced` 模式在设有并发上限时按占用比例（进行中 / 上限）避让。未配置时行为不变。
 - 修复 #169：四个管理接口遵循运行时 apiDomain，kiro 使用 management 域；保留域内区域回退，不跨域回退。
 - 域切换及持久化失败回滚使模型缓存失效；兼容管理响应中的 null 数组。
 - 保留已存储的 Profile ARN；真实上游多账号/区域验证尚未执行。本修复不宣称解决 #170。

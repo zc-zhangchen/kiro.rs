@@ -25,7 +25,8 @@ use super::{
         CreateClientKeyRequest, CreateClientKeyResponse, CredentialsQuery, GroupsQuery,
         ModelTestRequest,
         CredentialMetadataSchemaConfig,
-        SetAccountRpmLimitConfigRequest, SetAccountThrottleConfigRequest, SetDisabledRequest,
+        SetAccountConcurrencyLimitConfigRequest, SetAccountRpmLimitConfigRequest,
+        SetAccountThrottleConfigRequest, SetDisabledRequest, SetMaxConcurrencyRequest,
         SetGlobalProxyRequest,
         SetCacheMeteringConfigRequest, SetSessionAffinityConfigRequest,
         SetLoadBalancingModeRequest, SetLoadFactorRequest, SetLogGovernanceConfigRequest, SetPriorityRequest,
@@ -129,6 +130,39 @@ pub async fn set_credential_priority(
             id, payload.priority
         )))
         .into_response(),
+        Err(e) => e.into_http_response(),
+    }
+}
+
+/// POST /api/admin/credentials/:id/max-concurrency
+/// 设置凭据并发上限：`null` = 跟随全局，`0` = 不限制
+pub async fn set_credential_max_concurrency(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+    Json(payload): Json<SetMaxConcurrencyRequest>,
+) -> impl IntoResponse {
+    match state.service.set_max_concurrency(id, payload.max_concurrency) {
+        Ok(persisted) => {
+            let desc = match payload.max_concurrency {
+                None => "跟随全局".to_string(),
+                Some(0) => "不限制".to_string(),
+                Some(n) => n.to_string(),
+            };
+            let message = if persisted {
+                format!("凭据 #{} 并发上限已设置为 {}", id, desc)
+            } else {
+                format!(
+                    "凭据 #{} 并发上限已设置为 {}，但未写回凭据文件（单凭据格式或未指定凭据文件时不回写），重启后失效",
+                    id, desc
+                )
+            };
+            Json(super::types::SetMaxConcurrencyResponse {
+                success: true,
+                message,
+                persisted,
+            })
+            .into_response()
+        }
         Err(e) => e.into_http_response(),
     }
 }
@@ -712,6 +746,26 @@ pub async fn set_account_rpm_limit_config(
     Json(payload): Json<SetAccountRpmLimitConfigRequest>,
 ) -> impl IntoResponse {
     match state.service.set_account_rpm_limit_config(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// GET /api/admin/config/account-concurrency-limit
+/// 获取单账号并发上限配置
+pub async fn get_account_concurrency_limit_config(
+    State(state): State<AdminState>,
+) -> impl IntoResponse {
+    Json(state.service.get_account_concurrency_limit_config())
+}
+
+/// PUT /api/admin/config/account-concurrency-limit
+/// 更新单账号并发上限配置
+pub async fn set_account_concurrency_limit_config(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetAccountConcurrencyLimitConfigRequest>,
+) -> impl IntoResponse {
+    match state.service.set_account_concurrency_limit_config(payload) {
         Ok(response) => Json(response).into_response(),
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }
@@ -1657,7 +1711,32 @@ pub async fn stats_overview(State(state): State<AdminState>) -> impl IntoRespons
 }
 
 pub async fn stats_credential_activity(State(state): State<AdminState>) -> impl IntoResponse {
-    Json(state.usage_aggregator.query_credential_activity())
+    // 用量统计按请求完成记账；进行中请求数直接取调度器实时值，随这个 5 秒轮询一起返回，
+    // 卡片上的「并发 当前 / 上限」就不必等凭据列表 30 秒一次的刷新。
+    let mut activity: std::collections::HashMap<u64, super::types::CredentialActivityView> = state
+        .usage_aggregator
+        .query_credential_activity()
+        .into_iter()
+        .map(|(id, activity)| {
+            (
+                id,
+                super::types::CredentialActivityView {
+                    activity,
+                    in_flight: 0,
+                },
+            )
+        })
+        .collect();
+    for (id, in_flight) in state.service.credential_in_flight_counts() {
+        activity
+            .entry(id)
+            .or_insert_with(|| super::types::CredentialActivityView {
+                activity: Default::default(),
+                in_flight: 0,
+            })
+            .in_flight = in_flight;
+    }
+    Json(activity)
 }
 
 /// GET /api/admin/stats/timeseries?range=24h|7d|30d&granularity=hour|day&group=...
