@@ -4,10 +4,17 @@ import {
   concurrencyModeOf,
   describeConcurrencySetting,
   formatConcurrencyUsage,
+  concurrencyDraftOf,
   isConcurrencyFull,
   normalizeImportMaxConcurrency,
   parseConcurrencyInput,
 } from './concurrency.ts'
+
+test('form draft keeps the custom value and pre-fills a suggestion otherwise', () => {
+  assert.deepEqual(concurrencyDraftOf(8, 5), { mode: 'custom', value: '8' })
+  assert.deepEqual(concurrencyDraftOf(undefined, 5), { mode: 'inherit', value: '5' })
+  assert.deepEqual(concurrencyDraftOf(0, 3), { mode: 'unlimited', value: '3' })
+})
 
 test('batch import passes only non-negative integers through', () => {
   assert.equal(normalizeImportMaxConcurrency(0), 0, '0 = 不限制，必须保留')

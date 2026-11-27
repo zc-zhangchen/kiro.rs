@@ -276,6 +276,8 @@ export interface UpdateCredentialRequest {
   sourceChannel?: string
   /** 负载因子（均衡模式下的调度权重，>= 1，undefined 表示不修改） */
   loadFactor?: number
+  /** 并发上限覆盖：undefined = 不修改，null = 跟随全局，0 = 不限制 */
+  maxConcurrency?: number | null
   /** 整体更新 metadata；调用方应保留不认识的扩展字段 */
   metadata?: CredentialMetadata
 }

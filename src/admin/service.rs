@@ -2229,6 +2229,13 @@ impl AdminService {
             validate_credential_metadata(metadata, &self.credential_metadata_schema.lock())
                 .map_err(|error| AdminServiceError::InvalidCredential(error.to_string()))?;
         }
+        let max = crate::kiro::token_manager::MAX_CONCURRENCY_LIMIT;
+        if req.max_concurrency.flatten().is_some_and(|value| value > max) {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "maxConcurrency 必须在 0..={} 内（0 表示不限制）",
+                max
+            )));
+        }
         self.token_manager
             .update_credential(
                 id,
@@ -2244,6 +2251,7 @@ impl AdminService {
                     .map(|v| if v.is_empty() { None } else { Some(v) }),
                 req.metadata,
                 req.load_factor,
+                req.max_concurrency,
             )
             .map_err(|e| self.classify_error(e, id))
     }
@@ -3784,6 +3792,7 @@ impl AdminService {
                 None,            // source_channel 不修改
                 None,            // metadata 不修改
                 None,            // load_factor 不修改
+                None,            // max_concurrency 不修改
             )
             .map_err(|e| {
                 let msg = e.to_string();
@@ -4060,6 +4069,7 @@ impl AdminService {
                     *cred_id,
                     None,
                     Some(Some(url)),
+                    None,
                     None,
                     None,
                     None,
@@ -5328,6 +5338,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert!(!service.token_manager.credential_proxy_snapshot()[0].auto_assigned);
@@ -6542,6 +6553,44 @@ mod concurrency_limit_tests {
             body_json(response).await,
             json!({"1": {"todayCalls": 0, "rpm": 0, "inFlight": 0}})
         );
+    }
+
+    /// 编辑凭据：maxConcurrency 缺省不修改、null 跟随全局、0 不限制、n 单独设置，超范围 400。
+    #[tokio::test]
+    async fn update_credential_handles_max_concurrency_tri_state() {
+        let state = admin_state();
+        let update = |body: Value| {
+            let state = state.clone();
+            async move {
+                crate::admin::handlers::update_credential(
+                    State(state),
+                    Path(1),
+                    Json(serde_json::from_value(body).unwrap()),
+                )
+                .await
+                .into_response()
+                .status()
+            }
+        };
+
+        assert_eq!(update(json!({"maxConcurrency": 4})).await, StatusCode::OK);
+        assert_eq!(credential_json(&state)["maxConcurrency"], 4);
+
+        // 只改别的字段、不带 maxConcurrency：保持原值
+        assert_eq!(update(json!({"sourceChannel": "官方"})).await, StatusCode::OK);
+        assert_eq!(credential_json(&state)["maxConcurrency"], 4);
+
+        assert_eq!(update(json!({"maxConcurrency": 0})).await, StatusCode::OK);
+        assert_eq!(credential_json(&state)["maxConcurrency"], 0);
+
+        assert_eq!(update(json!({"maxConcurrency": null})).await, StatusCode::OK);
+        assert!(credential_json(&state).get("maxConcurrency").is_none(), "null 应回到跟随全局");
+
+        assert_eq!(
+            update(json!({"maxConcurrency": 10_001})).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(credential_json(&state).get("maxConcurrency").is_none(), "校验失败不改动");
     }
 
     #[tokio::test]

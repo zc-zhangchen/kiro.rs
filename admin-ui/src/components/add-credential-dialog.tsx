@@ -27,6 +27,15 @@ import {
   metadataDefaults,
 } from '@/components/credential-metadata-field'
 import type { CredentialMetadata, CredentialMetadataSchema } from '@/types/api'
+import { ConcurrencyLimitFields } from '@/components/credential-concurrency'
+import {
+  concurrencyDraftOf,
+  parseConcurrencyInput,
+  type ConcurrencyDraft,
+} from '@/lib/concurrency'
+
+/** 切到「单独设置」时输入框的预填值 */
+const DEFAULT_CUSTOM_CONCURRENCY = 5
 
 interface AddCredentialDialogProps {
   open: boolean
@@ -55,6 +64,10 @@ function AddCredentialDialogInner({ open, onOpenChange, metadataSchema }: AddCre
   const [groups, setGroups] = useState<string[]>([])
   const [sourceChannel, setSourceChannel] = useState('')
   const [loadFactor, setLoadFactor] = useState<number>(10)
+  // 默认跟随全局，大多数场景不用动；需要时可单独设置或不限制
+  const [concurrency, setConcurrency] = useState<ConcurrencyDraft>(() =>
+    concurrencyDraftOf(undefined, DEFAULT_CUSTOM_CONCURRENCY),
+  )
   const [metadata, setMetadata] = useState<CredentialMetadata>({
     type: 'normal',
     saleStatus: 'not_for_sale',
@@ -89,6 +102,7 @@ function AddCredentialDialogInner({ open, onOpenChange, metadataSchema }: AddCre
     setGroups([])
     setSourceChannel('')
     setLoadFactor(10)
+    setConcurrency(concurrencyDraftOf(undefined, DEFAULT_CUSTOM_CONCURRENCY))
     setMetadata(metadataDefaults(metadataSchema))
   }
 
@@ -121,6 +135,12 @@ function AddCredentialDialogInner({ open, onOpenChange, metadataSchema }: AddCre
       }
     }
 
+    const maxConcurrency = parseConcurrencyInput(concurrency.mode, concurrency.value)
+    if (!maxConcurrency.ok) {
+      toast.error(maxConcurrency.error)
+      return
+    }
+
     mutate(
       {
         authMethod,
@@ -142,6 +162,8 @@ function AddCredentialDialogInner({ open, onOpenChange, metadataSchema }: AddCre
         groups: groups,
         sourceChannel: sourceChannel.trim() || undefined,
         loadFactor: Number.isFinite(loadFactor) && loadFactor >= 1 ? loadFactor : 10,
+        // 跟随全局时不传（新凭据默认即跟随全局）；0 = 不限制
+        maxConcurrency: maxConcurrency.value ?? undefined,
         metadata,
       },
       {
@@ -485,6 +507,19 @@ function AddCredentialDialogInner({ open, onOpenChange, metadataSchema }: AddCre
               <p className="text-xs text-muted-foreground">
                 可选。均衡负载模式下按该权重平滑轮询，数值越大被调度频次越高，默认为 10。
               </p>
+            </div>
+
+            {/* 并发上限 */}
+            <div className="space-y-2">
+              <label htmlFor="add-credential-concurrency-mode" className="text-sm font-medium">
+                并发上限
+              </label>
+              <ConcurrencyLimitFields
+                idPrefix="add-credential-concurrency"
+                draft={concurrency}
+                onChange={setConcurrency}
+                disabled={isPending}
+              />
             </div>
 
             <CredentialMetadataEditor

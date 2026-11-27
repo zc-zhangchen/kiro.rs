@@ -27,6 +27,12 @@ import { getProxyPool } from '@/api/credentials'
 import { extractErrorMessage, maskProxyUrl, cn } from '@/lib/utils'
 import { GroupMultiSelect } from '@/components/group-select'
 import { CredentialMetadataEditor, metadataDefaults } from '@/components/credential-metadata-field'
+import { ConcurrencyLimitFields } from '@/components/credential-concurrency'
+import {
+  concurrencyDraftOf,
+  parseConcurrencyInput,
+  type ConcurrencyDraft,
+} from '@/lib/concurrency'
 import type { CredentialMetadata, CredentialMetadataSchema, CredentialStatusItem } from '@/types/api'
 
 type TabKey = 'general' | 'metadata'
@@ -64,6 +70,9 @@ export function EditCredentialDialog({
   const [groups, setGroups] = useState<string[]>(credential.groups ?? [])
   const [sourceChannel, setSourceChannel] = useState(credential.sourceChannel ?? '')
   const [loadFactor, setLoadFactor] = useState<number>(credential.loadFactor ?? 10)
+  const [concurrency, setConcurrency] = useState<ConcurrencyDraft>(() =>
+    concurrencyDraftOf(credential.maxConcurrency, credential.effectiveMaxConcurrency ?? 5),
+  )
   const [metadata, setMetadata] = useState<CredentialMetadata>(
     { ...metadataDefaults(metadataSchema), ...metadataValues(credential.metadata) },
   )
@@ -88,6 +97,9 @@ export function EditCredentialDialog({
       setGroups(credential.groups ?? [])
       setSourceChannel(credential.sourceChannel ?? '')
       setLoadFactor(credential.loadFactor ?? 10)
+      setConcurrency(
+        concurrencyDraftOf(credential.maxConcurrency, credential.effectiveMaxConcurrency ?? 5),
+      )
       setMetadata({
         ...metadataDefaults(metadataSchema),
         ...metadataValues(credential.metadata),
@@ -101,6 +113,13 @@ export function EditCredentialDialog({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
 
+    const maxConcurrency = parseConcurrencyInput(concurrency.mode, concurrency.value)
+    if (!maxConcurrency.ok) {
+      setActiveTab('general')
+      toast.error(maxConcurrency.error)
+      return
+    }
+
     mutate(
       {
         id: credential.id,
@@ -113,6 +132,8 @@ export function EditCredentialDialog({
           sourceChannel: sourceChannel,
           loadFactor:
             Number.isFinite(loadFactor) && loadFactor >= 1 ? loadFactor : 10,
+          // null = 跟随全局，0 = 不限制；与其它字段在同一次保存里写入
+          maxConcurrency: maxConcurrency.value,
           metadata,
         },
       },
@@ -244,6 +265,19 @@ export function EditCredentialDialog({
                   <p className="text-xs text-muted-foreground">
                     均衡负载模式下按该权重平滑轮询，数值越大被调度频次越高，默认为 10。
                   </p>
+                </div>
+
+                {/* 并发上限 */}
+                <div className="space-y-2">
+                  <label htmlFor="edit-credential-concurrency-mode" className="text-sm font-medium">
+                    并发上限
+                  </label>
+                  <ConcurrencyLimitFields
+                    idPrefix="edit-credential-concurrency"
+                    draft={concurrency}
+                    onChange={setConcurrency}
+                    disabled={isPending}
+                  />
                 </div>
 
                 {/* 代理配置 */}

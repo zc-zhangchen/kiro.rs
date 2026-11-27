@@ -11,6 +11,24 @@ export function concurrencyModeOf(maxConcurrency: number | null | undefined): Co
   return maxConcurrency === 0 ? 'unlimited' : 'custom'
 }
 
+/** 表单草稿：来源模式 + 自定义输入框里的文本 */
+export interface ConcurrencyDraft {
+  mode: ConcurrencyMode
+  value: string
+}
+
+/**
+ * 由凭据当前设置得到表单初始值。自定义时输入框回填该值；其它模式下预填
+ * `suggested`（通常是当前生效上限或全局默认值），切到「单独设置」时不用从零输入。
+ */
+export function concurrencyDraftOf(
+  maxConcurrency: number | null | undefined,
+  suggested: number,
+): ConcurrencyDraft {
+  const mode = concurrencyModeOf(maxConcurrency)
+  return { mode, value: String(mode === 'custom' ? maxConcurrency : suggested) }
+}
+
 /** 卡片上的「当前 / 上限」，不限制时显示「不限」 */
 export function formatConcurrencyUsage(
   inFlight: number | null | undefined,

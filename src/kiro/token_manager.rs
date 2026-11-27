@@ -4807,7 +4807,14 @@ impl MultiTokenManager {
         source_channel: Option<Option<String>>,
         metadata: Option<crate::kiro::model::credentials::CredentialMetadata>,
         load_factor: Option<u32>,
+        max_concurrency: Option<Option<u32>>,
     ) -> anyhow::Result<()> {
+        // 并发上限覆盖：None = 不修改；Some(None) = 跟随全局；Some(Some(0)) = 不限制
+        if let Some(Some(value)) =
+            max_concurrency.filter(|v| v.is_some_and(|n| n > MAX_CONCURRENCY_LIMIT))
+        {
+            anyhow::bail!("并发上限必须在 0..={} 内: {}", MAX_CONCURRENCY_LIMIT, value);
+        }
         let invalidate_models =
             proxy_url.is_some() || proxy_username.is_some() || proxy_password.is_some();
         {
@@ -4855,6 +4862,9 @@ impl MultiTokenManager {
             if let Some(lf) = load_factor {
                 entry.credentials.load_factor = lf.max(1);
                 entry.current_weight = 0;
+            }
+            if let Some(value) = max_concurrency {
+                entry.credentials.max_concurrency = value;
             }
         }
         if invalidate_models {
@@ -6054,7 +6064,7 @@ mod tests {
         let credential = KiroCredentials { id: Some(1), proxy_url: Some("http://localhost:1234".into()), ..Default::default() };
         let manager = MultiTokenManager::new(Config::default(), vec![credential], None, None, false).unwrap();
         let original = manager.credential_proxy_snapshot().remove(0);
-        manager.update_credential(1, None, Some(Some("http://localhost:5678".into())), None, None, None, None, None, None).unwrap();
+        manager.update_credential(1, None, Some(Some("http://localhost:5678".into())), None, None, None, None, None, None, None).unwrap();
         let stale = ProxyRotationUpdate { id: 1, target: Some("direct".into()), generation: original.generation, global_generation: original.global_generation };
         assert!(manager.apply_proxy_rotation(&[stale]).is_err());
         assert_eq!(manager.clone_credential(1).unwrap().proxy_url.as_deref(), Some("http://localhost:5678"));
@@ -8911,6 +8921,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
 
@@ -8940,7 +8951,18 @@ mod tests {
         };
 
         manager
-            .update_credential(1, None, None, None, None, None, None, Some(metadata), None)
+            .update_credential(
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(metadata),
+                None,
+                None,
+            )
             .unwrap();
 
         let snapshot = manager.snapshot();

@@ -436,6 +436,19 @@ pub struct UpdateCredentialRequest {
     #[serde(default)]
     #[serde(alias = "weight")]
     pub load_factor: Option<u32>,
+    /// 并发上限覆盖：字段缺省 = 不修改；`null` = 跟随全局；`0` = 不限制；其他值 = 该凭据自己的上限
+    #[serde(default, deserialize_with = "present_or_null")]
+    pub max_concurrency: Option<Option<u32>>,
+}
+
+/// 区分「字段缺省」与「显式 null」：缺省走 `#[serde(default)]` 得到 `None`，
+/// 出现（含 null）时包一层 `Some`。
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// 添加凭据成功响应
