@@ -420,6 +420,7 @@ impl QuotaAlerts {
         let permit = self.send_gate.clone().try_acquire_owned().map_err(|_| {
             AdminServiceError::RateLimited {
                 retry_after: Some("10".into()),
+                local: None,
             }
         })?;
         let channel = self.runtime.lock().channel.clone();

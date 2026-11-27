@@ -4814,6 +4814,8 @@ fn classify_rate_limit(error: &anyhow::Error) -> Option<AdminServiceError> {
         .downcast_ref::<UpstreamRateLimitError>()
         .map(|rate_limit| AdminServiceError::RateLimited {
             retry_after: rate_limit.retry_after().map(str::to_string),
+            // 网关自己的 RPM / 并发上限拒绝不能说成上游限流
+            local: rate_limit.local_kind(),
         })
 }
 
@@ -5589,11 +5591,42 @@ mod tests {
         let error = anyhow::Error::new(UpstreamRateLimitError::new(Some("120".to_string())));
         let classified = classify_rate_limit(&error).expect("应识别类型化上游 429");
 
-        match classified {
-            AdminServiceError::RateLimited { retry_after } => {
+        match &classified {
+            AdminServiceError::RateLimited { retry_after, local } => {
                 assert_eq!(retry_after.as_deref(), Some("120"));
+                assert_eq!(*local, None);
             }
             other => panic!("预期 RateLimited，实际为 {other:?}"),
+        }
+        assert!(classified.to_string().contains("上游"));
+    }
+
+    #[test]
+    fn local_rate_limits_are_not_reported_as_upstream_throttling() {
+        use crate::kiro::error::LocalRateLimit;
+
+        for (error, kind, text) in [
+            (
+                UpstreamRateLimitError::local_rpm_limit(42),
+                LocalRateLimit::Rpm,
+                "RPM",
+            ),
+            (
+                UpstreamRateLimitError::local_concurrency_limit(1),
+                LocalRateLimit::Concurrency,
+                "并发",
+            ),
+        ] {
+            let classified =
+                classify_rate_limit(&anyhow::Error::new(error)).expect("本地限流也应映射为 429");
+            match &classified {
+                AdminServiceError::RateLimited { local, .. } => assert_eq!(*local, Some(kind)),
+                other => panic!("预期 RateLimited，实际为 {other:?}"),
+            }
+            let message = classified.to_string();
+            assert!(message.contains(text), "{message}");
+            assert!(!message.contains("上游"), "{message}");
+            assert_eq!(classified.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
         }
     }
 
