@@ -172,11 +172,17 @@ fn validate_proxy_url(url: &str) -> anyhow::Result<()> {
 
 impl ProxyPoolManager {
     pub fn new(path: Option<PathBuf>, tls_backend: TlsBackend) -> Self {
-        let entries = path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str::<Vec<ProxyEntry>>(&s).ok())
-            .unwrap_or_default();
+        // 读不出来的 proxy_pool.json 先改名备份再从空池开始，之后的保存不会覆盖原数据；
+        // 连备份都做不了时不绑定文件，本次运行不写回。
+        let (entries, path) = match path {
+            Some(p) => {
+                match crate::common::fs::load_or_quarantine(&p, "代理池", load_proxy_entries) {
+                    Some(entries) => (entries, Some(p)),
+                    None => (Vec::new(), None),
+                }
+            }
+            None => (Vec::new(), None),
+        };
 
         let next_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
 
@@ -422,9 +428,21 @@ impl ProxyPoolManager {
         };
         let entries = self.entries.lock();
         let json = serde_json::to_string_pretty(&*entries)?;
-        std::fs::write(path, json)?;
+        crate::common::fs::write_atomic(path, json)?;
         Ok(())
     }
+}
+
+/// 读取 `proxy_pool.json`：文件不存在或为空时返回空池，内容无法解析时返回错误。
+fn load_proxy_entries(path: &std::path::Path) -> anyhow::Result<Vec<ProxyEntry>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = std::fs::read_to_string(path)?;
+    if content.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_str(&content)?)
 }
 
 // ============ 健康检查 ============
@@ -607,6 +625,38 @@ impl ProxyPoolManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_pool_file_is_backed_up_instead_of_overwritten() {
+        let dir = std::env::temp_dir().join(format!("proxy-pool-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proxy_pool.json");
+        std::fs::write(&path, "{ half-written").unwrap();
+
+        let pool = ProxyPoolManager::new(Some(path.clone()), TlsBackend::Rustls);
+        assert!(pool.list().is_empty());
+        pool.add("http://127.0.0.1:8080".to_string(), None).unwrap();
+
+        let backups: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("proxy_pool.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "坏文件应被改名备份");
+        assert_eq!(
+            std::fs::read_to_string(&backups[0]).unwrap(),
+            "{ half-written"
+        );
+
+        let reloaded = ProxyPoolManager::new(Some(path), TlsBackend::Rustls);
+        assert_eq!(reloaded.list().len(), 1, "新增的代理照常写回原路径");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn detected_proxy_probe_uses_separate_auth_without_persisting_it() {

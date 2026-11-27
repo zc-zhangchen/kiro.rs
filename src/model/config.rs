@@ -757,7 +757,9 @@ impl Config {
             .ok_or_else(|| anyhow::anyhow!("配置文件路径未知，无法保存配置"))?;
 
         let content = serde_json::to_string_pretty(self).context("序列化配置失败")?;
-        fs::write(path, content)
+        // 原子写入：写到一半崩溃 / 断电 / 磁盘写满时不会留下半截 JSON
+        // （半截的 config.json 会让下次启动直接退出）。
+        crate::common::fs::write_atomic(path, content)
             .with_context(|| format!("写入配置文件失败: {}", path.display()))?;
         Ok(())
     }
@@ -1003,6 +1005,27 @@ mod tests {
     fn model_api_429_retry_accepts_explicitly_disabled() {
         let config: Config = serde_json::from_str(r#"{"modelApi429RetryEnabled":false}"#).unwrap();
         assert!(!config.model_api_429_retry_enabled);
+    }
+
+    #[test]
+    fn save_writes_atomically_without_leftover_temp_files() {
+        let dir = std::env::temp_dir().join(format!("config-save-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        let mut config = Config::load(&path).unwrap();
+        config.account_rpm_limit = 77;
+        config.save().unwrap();
+        config.account_rpm_limit = 88;
+        config.save().unwrap();
+
+        assert_eq!(Config::load(&path).unwrap().account_rpm_limit, 88);
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["config.json".to_string()], "不应残留临时文件");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
