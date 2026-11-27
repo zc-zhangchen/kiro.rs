@@ -2935,7 +2935,7 @@ impl MultiTokenManager {
         // 加锁规则：任何地方获取 persist_lock，都必须先拿 persist_lock、再拿 entries.lock
         // （中间可以夹其它锁，如 `apply_proxy_rotation` 的 proxy 锁），且不得在持有
         // entries.lock 时去拿 persist_lock，否则会与其它获取点互相等待而死锁。
-        // 目前的获取点：这里、`set_max_concurrency`、`apply_proxy_rotation`。
+        // 目前的获取点：这里、`update_credential`、`set_max_concurrency`、`apply_proxy_rotation`。
         let _write_guard = self.persist_lock.lock();
         self.persist_credentials_holding_lock()
     }
@@ -2962,19 +2962,14 @@ impl MultiTokenManager {
         // 序列化为 pretty JSON
         let json = serde_json::to_string_pretty(&credentials).context("序列化凭据失败")?;
 
-        // 原子落盘：先写临时文件再 rename（同目录 rename 原子），避免崩溃 / 并发导致半截文件。
-        let tmp = path.with_extension("json.tmp");
-        let write_atomic = || -> std::io::Result<()> {
-            std::fs::write(&tmp, &json)?;
-            std::fs::rename(&tmp, path)
-        };
-        let write_result = if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::task::block_in_place(write_atomic)
-        } else {
-            write_atomic()
+        // 原子落盘：同目录临时文件 fsync + rename（保留原文件权限），避免崩溃 / 并发导致半截文件。
+        let write_result = match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| crate::common::fs::write_atomic(path, &json))
+            }
+            _ => crate::common::fs::write_atomic(path, &json),
         };
         if let Err(e) = write_result {
-            let _ = std::fs::remove_file(&tmp); // 清理可能残留的临时文件
             return Err(e).with_context(|| format!("回写凭据文件失败: {:?}", path));
         }
 
@@ -4817,12 +4812,48 @@ impl MultiTokenManager {
         }
         let invalidate_models =
             proxy_url.is_some() || proxy_username.is_some() || proxy_password.is_some();
-        {
+
+        struct PreviousEditableFields {
+            proxy_generation: u64,
+            proxy_temporary_direct: bool,
+            proxy_auto_assigned: bool,
+            email: Option<String>,
+            proxy_url: Option<String>,
+            proxy_username: Option<String>,
+            proxy_password: Option<String>,
+            groups: Vec<String>,
+            source_channel: Option<String>,
+            metadata: crate::kiro::model::credentials::CredentialMetadata,
+            load_factor: u32,
+            current_weight: i64,
+            max_concurrency: Option<u32>,
+        }
+
+        // 持 persist_lock 覆盖「修改 → 写盘 → 失败回滚」：遵循 persist_lock → entries.lock 锁序，
+        // 回滚时仅恢复可编辑字段，不触碰后台可能并发刷新过的 OAuth Token。
+        let _write_guard = self.persist_lock.lock();
+        let previous = {
             let mut entries = self.entries.lock();
             let entry = entries
                 .iter_mut()
                 .find(|e| e.id == id)
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+
+            let prev = PreviousEditableFields {
+                proxy_generation: entry.proxy_generation,
+                proxy_temporary_direct: entry.credentials.proxy_temporary_direct,
+                proxy_auto_assigned: entry.credentials.proxy_auto_assigned,
+                email: entry.credentials.email.clone(),
+                proxy_url: entry.credentials.proxy_url.clone(),
+                proxy_username: entry.credentials.proxy_username.clone(),
+                proxy_password: entry.credentials.proxy_password.clone(),
+                groups: entry.credentials.groups.clone(),
+                source_channel: entry.credentials.source_channel.clone(),
+                metadata: entry.credentials.metadata.clone(),
+                load_factor: entry.credentials.load_factor,
+                current_weight: entry.current_weight,
+                max_concurrency: entry.credentials.max_concurrency,
+            };
 
             if invalidate_models {
                 entry.proxy_generation = entry.proxy_generation.wrapping_add(1);
@@ -4866,11 +4897,31 @@ impl MultiTokenManager {
             if let Some(value) = max_concurrency {
                 entry.credentials.max_concurrency = value;
             }
+            prev
+        };
+
+        if let Err(err) = self.persist_credentials_holding_lock() {
+            if let Some(entry) = self.entries.lock().iter_mut().find(|e| e.id == id) {
+                entry.proxy_generation = previous.proxy_generation;
+                entry.credentials.proxy_temporary_direct = previous.proxy_temporary_direct;
+                entry.credentials.proxy_auto_assigned = previous.proxy_auto_assigned;
+                entry.credentials.email = previous.email;
+                entry.credentials.proxy_url = previous.proxy_url;
+                entry.credentials.proxy_username = previous.proxy_username;
+                entry.credentials.proxy_password = previous.proxy_password;
+                entry.credentials.groups = previous.groups;
+                entry.credentials.source_channel = previous.source_channel;
+                entry.credentials.metadata = previous.metadata;
+                entry.credentials.load_factor = previous.load_factor;
+                entry.current_weight = previous.current_weight;
+                entry.credentials.max_concurrency = previous.max_concurrency;
+            }
+            return Err(err);
         }
+
         if invalidate_models {
             self.invalidate_model_cache(id);
         }
-        self.persist_credentials()?;
         Ok(())
     }
 

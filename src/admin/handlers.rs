@@ -745,9 +745,14 @@ pub async fn set_account_rpm_limit_config(
     State(state): State<AdminState>,
     Json(payload): Json<SetAccountRpmLimitConfigRequest>,
 ) -> impl IntoResponse {
-    match state.service.set_account_rpm_limit_config(payload) {
-        Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    let service = state.service.clone();
+    match tokio::task::spawn_blocking(move || service.set_account_rpm_limit_config(payload)).await {
+        Ok(Ok(response)) => Json(response).into_response(),
+        Ok(Err(e)) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(join_error) => {
+            let e = super::error::AdminServiceError::InternalError(join_error.to_string());
+            (e.status_code(), Json(e.into_response())).into_response()
+        }
     }
 }
 
@@ -765,9 +770,16 @@ pub async fn set_account_concurrency_limit_config(
     State(state): State<AdminState>,
     Json(payload): Json<SetAccountConcurrencyLimitConfigRequest>,
 ) -> impl IntoResponse {
-    match state.service.set_account_concurrency_limit_config(payload) {
-        Ok(response) => Json(response).into_response(),
-        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    let service = state.service.clone();
+    match tokio::task::spawn_blocking(move || service.set_account_concurrency_limit_config(payload))
+        .await
+    {
+        Ok(Ok(response)) => Json(response).into_response(),
+        Ok(Err(e)) => (e.status_code(), Json(e.into_response())).into_response(),
+        Err(join_error) => {
+            let e = super::error::AdminServiceError::InternalError(join_error.to_string());
+            (e.status_code(), Json(e.into_response())).into_response()
+        }
     }
 }
 

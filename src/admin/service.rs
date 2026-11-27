@@ -3250,10 +3250,16 @@ impl AdminService {
                 "至少提供 enabled 或 limit 一个字段".to_string(),
             ));
         }
+        if let Some(value) = req.limit.filter(|v| !(1..=100_000).contains(v)) {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "RPM 上限必须在 1..=100000 内: {}",
+                value
+            )));
+        }
 
         self.token_manager
             .set_account_rpm_limit_config(req.enabled, req.limit)
-            .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
 
         Ok(self.get_account_rpm_limit_config())
     }
@@ -3274,10 +3280,17 @@ impl AdminService {
                 "至少提供 enabled 或 limit 一个字段".to_string(),
             ));
         }
+        let max = crate::kiro::token_manager::MAX_CONCURRENCY_LIMIT;
+        if let Some(value) = req.limit.filter(|v| !(1..=max).contains(v)) {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "并发上限必须在 1..={} 内: {}",
+                max, value
+            )));
+        }
 
         self.token_manager
             .set_account_concurrency_limit_config(req.enabled, req.limit)
-            .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
 
         Ok(self.get_account_concurrency_limit_config())
     }
@@ -6603,5 +6616,71 @@ mod concurrency_limit_tests {
         .unwrap();
         let error = state.service.add_credential(request).await.unwrap_err();
         assert!(matches!(error, AdminServiceError::InvalidCredential(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn concurrency_config_and_credential_update_map_persist_failure_to_500_and_roll_back() {
+        let missing_dir =
+            std::env::temp_dir().join(format!("missing-dir-{}", uuid::Uuid::new_v4()));
+        let config_path = missing_dir.join("config.json");
+        let creds_path = missing_dir.join("credentials.json");
+        let credential = KiroCredentials {
+            id: Some(1),
+            access_token: Some("token".to_string()),
+            refresh_token: Some("refresh-token-".repeat(4)),
+            max_concurrency: Some(3),
+            source_channel: Some("初始渠道".to_string()),
+            ..KiroCredentials::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(
+                Config::load(&config_path).unwrap(),
+                vec![credential],
+                None,
+                Some(creds_path),
+                true,
+            )
+            .unwrap(),
+        );
+        let state = crate::admin::middleware::AdminState::new(
+            "fixture-admin",
+            AdminService::new(manager, Vec::new()),
+            Arc::new(crate::admin::client_keys::ClientKeyManager::new()),
+            Arc::new(crate::admin::usage_stats::UsageAggregator::new()),
+            Arc::new(crate::admin::trace_db::TraceStore::open_in_memory().unwrap()),
+            Arc::new(crate::admin::groups::GroupManager::new()),
+        );
+
+        // 1. 全局并发配置写盘失败应返回 500（而非 400），且运行时回滚保持未启用
+        let resp = crate::admin::handlers::set_account_concurrency_limit_config(
+            State(state.clone()),
+            Json(serde_json::from_value(json!({"enabled": true, "limit": 8})).unwrap()),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            serde_json::to_value(state.service.get_account_concurrency_limit_config()).unwrap(),
+            json!({"enabled": false, "limit": 5})
+        );
+
+        // 2. 编辑凭据写盘失败应返回 500，且内存中的 maxConcurrency 与其它字段均回滚
+        let resp = crate::admin::handlers::update_credential(
+            State(state.clone()),
+            Path(1),
+            Json(
+                serde_json::from_value(json!({
+                    "maxConcurrency": 9,
+                    "sourceChannel": "新渠道"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let cred = credential_json(&state);
+        assert_eq!(cred["maxConcurrency"], 3, "写盘失败后应恢复原并发上限");
+        assert_eq!(cred["sourceChannel"], "初始渠道", "写盘失败后应恢复其它可编辑字段");
     }
 }

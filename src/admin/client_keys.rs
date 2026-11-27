@@ -200,16 +200,9 @@ impl ClientKeyManager {
                 // 更新的快照已经落盘
                 return;
             }
-            let mut tmp_name = path.as_os_str().to_os_string();
-            tmp_name.push(".tmp");
-            let tmp = PathBuf::from(tmp_name);
-            let result = std::fs::write(&tmp, &json).and_then(|()| std::fs::rename(&tmp, path));
-            match result {
+            match crate::common::fs::write_atomic(path, &json) {
                 Ok(()) => *written = version,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    tracing::warn!("写入客户端 Key 文件失败: {}", e);
-                }
+                Err(e) => tracing::warn!("写入客户端 Key 文件失败: {}", e),
             }
         };
         match tokio::runtime::Handle::try_current() {

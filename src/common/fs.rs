@@ -18,8 +18,9 @@ fn file_name_of(path: &Path) -> std::io::Result<&std::ffi::OsStr> {
 /// 原子写入：先写同目录临时文件并 fsync，再 rename 覆盖目标。
 ///
 /// 写到一半崩溃、断电或磁盘写满时，目标文件要么是旧内容、要么是完整的新内容，
-/// 不会留下半截文件。临时文件名带进程号和序号，并发写同一文件不会共用临时文件
-/// （最终内容以最后一次 rename 为准）。失败时清理临时文件。
+/// 不会留下半截文件。Unix 下临时文件以 `0o600` 创建，若目标文件已存在则继承原文件权限
+/// （防止 `0600` 的 `config.json` 保存后退化为 `0644`）。临时文件名带进程号和序号，
+/// 并发写同一文件不会共用临时文件（最终内容以最后一次 rename 为准）。失败时清理临时文件。
 pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     let mut tmp_name = file_name_of(path)?.to_os_string();
     tmp_name.push(format!(
@@ -28,10 +29,24 @@ pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let tmp = path.with_file_name(tmp_name);
+    let existing_permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
 
     let result = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
         file.write_all(contents.as_ref())?;
+        #[cfg(unix)]
+        if let Some(perms) = existing_permissions {
+            file.set_permissions(perms)?;
+        }
+        #[cfg(not(unix))]
+        let _ = existing_permissions;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
@@ -57,13 +72,27 @@ pub fn quarantine_corrupt_file(path: &Path) -> std::io::Result<PathBuf> {
     Ok(backup)
 }
 
-/// 加载状态文件；失败（解析错误等）时先把原文件隔离备份，再在原路径上从空状态继续。
+/// 判断加载错误是否属于「文件内容损坏」（JSON 解析失败或非 UTF-8 乱码），
+/// 而非权限不足（`PermissionDenied`）等底层 I/O 错误。
+fn is_corrupt_data_error(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if cause.is::<serde_json::Error>() {
+            return true;
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            return io_err.kind() == std::io::ErrorKind::InvalidData;
+        }
+    }
+    false
+}
+
+/// 加载状态文件；内容损坏（JSON 解析失败或非 UTF-8）时先把原文件隔离备份，再在原路径上从空状态继续。
 ///
-/// - 加载成功，或隔离后重新加载成功：返回 `Some`，调用方可以照常绑定原路径保存。
-/// - 隔离失败（或隔离后仍加载失败）：返回 `None`。调用方应退回到**不绑定文件**的空状态，
-///   避免后续保存覆盖掉这个读不出来的原文件。
+/// - 加载成功，或损坏文件隔离后重新加载成功：返回 `Some`，调用方可以照常绑定原路径保存。
+/// - 权限不足等非损坏类 I/O 错误，或隔离失败 / 隔离后仍加载失败：返回 `None`。
+///   调用方应退回到**不绑定文件**的空状态，避免后续保存移走或覆盖完好的原文件。
 ///
-/// 两种失败都会打 error 日志，写明原文件和备份位置。
+/// 失败均会打 error 日志，写明原因、原文件和备份位置。
 pub fn load_or_quarantine<T>(
     path: &Path,
     what: &str,
@@ -73,6 +102,13 @@ pub fn load_or_quarantine<T>(
         Ok(value) => return Some(value),
         Err(error) => error,
     };
+    if !is_corrupt_data_error(&error) {
+        tracing::error!(
+            "{what}文件 {} 读取失败（{error:#}）；保留原文件不动，本次运行不会写回该文件",
+            path.display()
+        );
+        return None;
+    }
     match quarantine_corrupt_file(path) {
         Ok(backup) => match load(path) {
             Ok(value) => {
@@ -206,12 +242,52 @@ mod tests {
 
     #[test]
     fn load_or_quarantine_returns_none_when_backup_is_impossible() {
-        // 加载失败且文件不存在（无法改名备份）：返回 None，调用方不绑定路径
+        // 损坏错误但原文件已不存在（无法改名备份）：返回 None，调用方不绑定路径
         let dir = temp_dir("load-quarantine-none");
         let path = dir.join("missing.json");
-        let result: Option<Vec<u32>> =
-            load_or_quarantine(&path, "测试", |_| anyhow::bail!("unreadable"));
+        let result: Option<Vec<u32>> = load_or_quarantine(&path, "测试", |_| {
+            Err(serde_json::from_str::<Vec<u32>>("broken").unwrap_err().into())
+        });
         assert_eq!(result, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_or_quarantine_keeps_intact_file_on_permission_or_io_error() {
+        let dir = temp_dir("load-quarantine-perm");
+        let path = dir.join("state.json");
+        std::fs::write(&path, "[1,2,3]").unwrap();
+
+        let result: Option<Vec<u32>> = load_or_quarantine(&path, "测试", |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into())
+        });
+        assert_eq!(result, None, "权限错误应返回 None，不绑定写回路径");
+        assert!(path.exists(), "完好原文件不得被改名移走");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1,2,3]");
+        assert_eq!(file_names(&dir), vec!["state.json".to_string()]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_defaults_to_0600_and_preserves_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("write-atomic-mode");
+        let path = dir.join("config.json");
+
+        write_atomic(&path, "{}").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomic(&path, "{\"a\":1}").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
