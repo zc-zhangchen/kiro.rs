@@ -207,15 +207,13 @@ async fn main() {
         .cache_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let client_keys_path = admin::client_keys::default_path_in(&cache_dir);
+    // 读不出来的 client_api_keys.json 先改名备份（`.corrupt-<时间戳>`），再在原路径上从空表开始，
+    // 管理面板里的新改动能照常保存；连备份都做不了时退回不绑定文件的空表，避免覆盖原数据。
     let client_key_manager = std::sync::Arc::new(
-        admin::ClientKeyManager::load(&client_keys_path).unwrap_or_else(|e| {
-            tracing::warn!(
-                "加载客户端 Key 失败 ({}): {}",
-                client_keys_path.display(),
-                e
-            );
-            admin::ClientKeyManager::new()
-        }),
+        common::fs::load_or_quarantine(&client_keys_path, "客户端 Key ", |path| {
+            admin::ClientKeyManager::load(path)
+        })
+        .unwrap_or_else(admin::ClientKeyManager::new),
     );
     let usage_recorder = std::sync::Arc::new(admin::UsageRecorder::with_retention(
         cache_dir.clone(),
@@ -228,11 +226,14 @@ async fn main() {
     // 启动时若文件不存在则首次创建，并把现有凭据 / 客户端 Key 的 groups 字段反向迁移进去，
     // 保证老用户升级后所有已用分组都自动注册，不会因为本次改造而消失。
     let groups_path = admin::groups::default_path_in(&cache_dir);
-    let group_manager =
-        std::sync::Arc::new(admin::GroupManager::load(&groups_path).unwrap_or_else(|e| {
-            tracing::warn!("加载分组注册表失败 ({}): {}", groups_path.display(), e);
-            admin::GroupManager::new()
-        }));
+    // 同上：读不出来的 groups.json 先备份再从空表开始；下面的反向迁移会把凭据 / 客户端 Key
+    // 正在使用的分组名重新注册回来。
+    let group_manager = std::sync::Arc::new(
+        common::fs::load_or_quarantine(&groups_path, "分组注册表", |path| {
+            admin::GroupManager::load(path)
+        })
+        .unwrap_or_else(admin::GroupManager::new),
+    );
     {
         let mut all_used: Vec<String> = token_manager.list_credential_groups();
         all_used.extend(client_key_manager.used_group_names());
