@@ -64,3 +64,30 @@ export function describeCacheHitOverride(value: CacheHitOverride | undefined): s
   if (value.mode === 'off') return '命中率区间关闭'
   return `命中率 ${formatPct(value.minPct)}~${formatPct(value.maxPct)}%`
 }
+
+/**
+ * 包装计量配置的 `mutate`：当服务端返回 `persistWarning`（仅当前进程生效、写回 config.json 失败）时
+ * 弹出警告，再衔接 `useFieldSaver` 的行内保存态回调。
+ */
+export function withPersistWarning<
+  TVars,
+  TData extends { persistWarning?: string },
+>(
+  mutate: (
+    vars: TVars,
+    opts: { onSuccess?: (data: TData) => void; onError?: (err: unknown) => void },
+  ) => void,
+  warn: (message: string) => unknown,
+) {
+  return (
+    vars: TVars,
+    opts: { onSuccess?: () => void; onError?: (err: unknown) => void },
+  ) =>
+    mutate(vars, {
+      onError: opts.onError,
+      onSuccess: (data) => {
+        if (data.persistWarning) warn(data.persistWarning)
+        opts.onSuccess?.()
+      },
+    })
+}

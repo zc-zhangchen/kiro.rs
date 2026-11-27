@@ -1034,7 +1034,7 @@ function useTraceColumns(): ConsoleColumn<TraceRecord>[] {
         id: 'usageSource',
         header: '用量来源',
         optional: true,
-        hint: '上游真值 / 本地估算 / 无断点',
+        hint: '上游真值 / 本地估算 / 区间调整 / 无断点',
         cell: (r) => <UsageSourceBadge source={r.usageSource} /> ,
       },
       {

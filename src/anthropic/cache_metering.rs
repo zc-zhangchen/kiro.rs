@@ -110,16 +110,25 @@ pub struct CacheUsage {
 }
 
 impl CacheUsage {
+    /// 在给定的 `total_real` 下是否实际套用命中率区间（与 [`apply_hit_ratio`] 条件严格一致）。
+    pub fn is_adjusted(&self, total_real: i32) -> bool {
+        total_real > 1
+            && self.cache_covered_est > 0
+            && self.prompt_total_est > 0
+            && self.hit_ratio.is_some_and(f64::is_finite)
+    }
+
     /// 按真实 total 口径把 prompt 拆成三个互斥的部分，返回
     /// `(input_tokens, cache_creation, cache_read)`，相加严格 == `total_real`。
     ///
-    /// `hit_ratio` 为 `None` 时按估算如实拆分（见 [`Self::split_estimated`]）；
-    /// 为 `Some(h)` 时改用命中率区间（见 [`apply_hit_ratio`]）。
+    /// 未套用命中率区间时按估算如实拆分（见 [`Self::split_estimated`]）；
+    /// 套用时按 `hit_ratio` 拆分（见 [`apply_hit_ratio`]）。
     pub fn split_against_total(&self, total_real: i32) -> (i32, i32, i32) {
         let estimated = self.split_estimated(total_real);
-        match self.hit_ratio {
-            Some(h) => apply_hit_ratio(total_real.max(0), h, estimated),
-            None => estimated,
+        if self.is_adjusted(total_real) {
+            apply_hit_ratio(total_real, self.hit_ratio.unwrap_or(0.0), estimated)
+        } else {
+            estimated
         }
     }
 

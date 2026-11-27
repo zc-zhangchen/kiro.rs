@@ -843,9 +843,9 @@ impl AdminService {
     /// 只改提供的边界，在服务端与当前值合并。
     ///
     /// 整个「读当前值 → 合并校验 → 落盘 → 改运行时」串行执行，避免并发 PUT 互相覆盖。
-    /// 涉及命中率区间时先落盘再改运行时：落盘失败整体返回错误、运行时保持原样，
-    /// 不会出现「页面显示已保存、重启后丢失」。只改计量开关时沿用旧行为：它是应急开关，
-    /// 配置目录只读时也要能临时关掉，落盘失败只记 warn。
+    /// 涉及命中率区间时先落盘再改运行时：落盘失败整体返回错误、运行时保持原样（含同请求携带的 `enabled`），
+    /// 不会出现「页面显示已保存、重启后丢失」。仅单独修改计量开关且存在运行时 `CacheMeter` 时沿用旧行为：
+    /// 它是应急开关，配置目录只读时也要能临时关掉，落盘失败只记 warn 并返回 `persistWarning`。
     /// 配置文件路径未知时 `update_config_file` 本身就只在当前进程生效（会记 warn）。
     ///
     /// 内部有同步文件读写，异步上下文里应放进 `spawn_blocking` 调用。
@@ -887,7 +887,7 @@ impl AdminService {
         });
         let persist_warning = match persisted {
             Ok(()) => None,
-            Err(e) if !hit_range_changed => {
+            Err(e) if !hit_range_changed && self.cache_meter.is_some() => {
                 tracing::warn!("持久化 prompt cache 计量开关失败，仅当前进程生效: {}", e);
                 Some(format!(
                     "已在当前进程生效，但写入 config.json 失败，重启后会恢复原值：{e}"
@@ -5997,6 +5997,20 @@ mod cache_metering_config_tests {
             .expect("只改计量开关时落盘失败不应报错");
         assert!(!resp.enabled);
         assert!(!meter.is_enabled());
+        assert!(resp.persist_warning.is_some());
+
+        // 没有运行时 meter 时，写盘失败意味着任何地方都未生效，即使只改开关也必须报错
+        let no_meter_service = service_with(Config::load(&path).unwrap());
+        assert!(
+            no_meter_service
+                .set_cache_metering_config(SetCacheMeteringConfigRequest {
+                    enabled: Some(false),
+                    ..Default::default()
+                })
+                .is_err(),
+            "无运行时 meter 且落盘失败时不应宣称已在当前进程生效"
+        );
+        assert!(no_meter_service.get_cache_metering_config().enabled);
     }
 
     /// HTTP handler 经 spawn_blocking 调用：状态码与响应体映射正确。

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { Cpu, Bot, Sparkles, Wrench, Plus, Trash2, Save, Loader2, AlertCircle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -23,8 +23,7 @@ import { reportSaveError } from '@/components/settings/report-error'
 import { extractErrorMessage, cn, parseError } from '@/lib/utils'
 import type { CacheHitRange, CustomModelItem, AvailableModelItem } from '@/types/api'
 import { ToolCompatibilitySetting } from '@/components/settings/tool-compatibility-setting'
-import { DEFAULT_CACHE_HIT_RANGE, buildRangeBoundPatch } from '@/lib/cache-hit'
-import type { CacheMeteringConfigPatch } from '@/api/credentials'
+import { DEFAULT_CACHE_HIT_RANGE, buildRangeBoundPatch, withPersistWarning } from '@/lib/cache-hit'
 
 // ──── 厂商定义 ────────────────────────────────────────────────────────────
 
@@ -99,18 +98,8 @@ export function ModelsSection() {
   const { data: cacheMetering, isLoading: cacheLoading } = useCacheMeteringConfig()
   const { mutate: mutateCacheMetering } = useSetCacheMeteringConfig()
   // 保存成功但未能写回 config.json 时（只改计量开关的应急路径）提示重启后会丢失
-  const saveCacheMetering = useCallback(
-    (
-      vars: CacheMeteringConfigPatch,
-      opts: { onSuccess?: () => void; onError?: (err: unknown) => void },
-    ) =>
-      mutateCacheMetering(vars, {
-        onError: opts.onError,
-        onSuccess: (data) => {
-          if (data.persistWarning) toast.warning(data.persistWarning)
-          opts.onSuccess?.()
-        },
-      }),
+  const saveCacheMetering = useMemo(
+    () => withPersistWarning(mutateCacheMetering, toast.warning),
     [mutateCacheMetering],
   )
   const cacheSaver = useFieldSaver(saveCacheMetering, reportSaveError)
@@ -279,6 +268,7 @@ export function ModelsSection() {
               value={shownRange.minPct}
               min={0}
               max={100}
+              step="any"
               unit="%"
               presets={[50, 60, 70].filter((p) => p <= shownRange.maxPct)}
               onCommit={(next) => saveRangeBound('hitRangeMin', 'minPct', next)}
@@ -292,6 +282,7 @@ export function ModelsSection() {
               value={shownRange.maxPct}
               min={0}
               max={100}
+              step="any"
               unit="%"
               presets={[80, 90, 95].filter((p) => p >= shownRange.minPct)}
               onCommit={(next) => saveRangeBound('hitRangeMax', 'maxPct', next)}

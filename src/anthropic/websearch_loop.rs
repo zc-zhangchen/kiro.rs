@@ -146,7 +146,7 @@ impl RoundOutcome {
         );
         (
             split_simulated_usage(total_input_tokens, output_tokens, cache_usage),
-            UsageSource::resolve(false, &cache_usage),
+            UsageSource::resolve(false, &cache_usage, total_input_tokens),
         )
     }
 }
@@ -554,7 +554,7 @@ async fn run_round(
                 error_message,
                 credential_id: 0,
                 token_usage: Some(token_usage),
-                usage_source: UsageSource::resolve(false, &cache_usage),
+                usage_source: UsageSource::resolve(false, &cache_usage, fallback_input_tokens),
                 credits: 0.0,
             });
         }

@@ -176,11 +176,15 @@ impl UsageSource {
         }
     }
 
-    /// 由「上游是否给了精确用量」与「本地模拟是否覆盖到前缀 / 是否套用了命中率区间」推断来源。
-    pub fn resolve(has_provider_usage: bool, cache_usage: &super::cache_metering::CacheUsage) -> Self {
+    /// 由「上游是否给了精确用量」与「本地模拟是否覆盖到前缀 / 是否在 `total_input` 下实际套用了命中率区间」推断来源。
+    pub fn resolve(
+        has_provider_usage: bool,
+        cache_usage: &super::cache_metering::CacheUsage,
+        total_input: i32,
+    ) -> Self {
         if has_provider_usage {
             Self::Provider
-        } else if cache_usage.hit_ratio.is_some() {
+        } else if cache_usage.is_adjusted(total_input) {
             Self::Adjusted
         } else if cache_usage.cache_covered_est > 0 {
             Self::Simulated
@@ -1628,12 +1632,13 @@ impl Drop for StreamSettlement {
 /// 从 StreamContext 提取用量，转成 trace 行用量（与 record_stream_usage 同源）
 fn stream_trace_usage(ctx: &StreamContext) -> TraceUsage {
     let (input, cache_creation, cache_read) = ctx.resolved_usage();
+    let total_input = input.saturating_add(cache_creation).saturating_add(cache_read);
     TraceUsage {
         input_tokens: input.max(0) as u64,
         output_tokens: ctx.resolved_output_tokens() as u64,
         cache_creation_tokens: cache_creation.max(0) as u64,
         cache_read_tokens: cache_read.max(0) as u64,
-        source: UsageSource::resolve(ctx.provider_token_usage.is_some(), &ctx.cache_usage),
+        source: UsageSource::resolve(ctx.provider_token_usage.is_some(), &ctx.cache_usage, total_input),
         credits: if ctx.credits.is_finite() && ctx.credits > 0.0 {
             ctx.credits
         } else {
@@ -2281,7 +2286,13 @@ pub(crate) async fn execute_non_stream_request(
             } else {
                 0.0
             },
-            source: UsageSource::resolve(provider_token_usage.is_some(), &cache_usage),
+            source: UsageSource::resolve(
+                provider_token_usage.is_some(),
+                &cache_usage,
+                final_input_tokens
+                    .saturating_add(cache_creation_tokens)
+                    .saturating_add(cache_read_tokens),
+            ),
         },
     );
     Ok((response_body, credential_id))
@@ -3678,20 +3689,25 @@ mod tests {
             ..simulated
         };
         assert_eq!(
-            UsageSource::resolve(false, &simulated),
+            UsageSource::resolve(false, &simulated, 100),
             UsageSource::Simulated
         );
         assert_eq!(
-            UsageSource::resolve(false, &adjusted),
+            UsageSource::resolve(false, &adjusted, 100),
             UsageSource::Adjusted
         );
         assert_eq!(
-            UsageSource::resolve(true, &adjusted),
+            UsageSource::resolve(false, &adjusted, 1),
+            UsageSource::Simulated,
+            "total <= 1 时未实际套用区间，应保持 Simulated"
+        );
+        assert_eq!(
+            UsageSource::resolve(true, &adjusted, 100),
             UsageSource::Provider,
             "上游真值优先"
         );
         assert_eq!(
-            UsageSource::resolve(false, &CacheUsage::default()),
+            UsageSource::resolve(false, &CacheUsage::default(), 100),
             UsageSource::None
         );
         assert_eq!(UsageSource::Adjusted.as_db(), Some("adjusted"));

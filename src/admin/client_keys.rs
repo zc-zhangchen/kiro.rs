@@ -172,7 +172,8 @@ impl ClientKeyManager {
 
     /// 落盘：在写锁内生成快照，释放写锁后再写文件，避免持锁做磁盘 I/O 挡住
     /// 请求路径上的读锁（鉴权、命中率区间覆盖查询）。并发保存时按版本号只写最新快照，
-    /// 较旧的快照不会覆盖较新的。调用后写锁已释放，调用方不能再使用 `inner`。
+    /// 较旧的快照不会覆盖较新的；先写同目录临时文件再 rename 原子替换，防止半截文件。
+    /// 调用后写锁已释放，调用方不能再使用 `inner`。
     fn persist(&self, mut inner: RwLockWriteGuard<'_, Inner>) {
         let Some(path) = &self.path else {
             return;
@@ -193,14 +194,29 @@ impl ClientKeyManager {
                 return;
             }
         };
-        let mut written = self.save_lock.lock();
-        if version <= *written {
-            // 更新的快照已经落盘
-            return;
-        }
-        match std::fs::write(path, json) {
-            Ok(()) => *written = version,
-            Err(e) => tracing::warn!("写入客户端 Key 文件失败: {}", e),
+        let write_snapshot = || {
+            let mut written = self.save_lock.lock();
+            if version <= *written {
+                // 更新的快照已经落盘
+                return;
+            }
+            let mut tmp_name = path.as_os_str().to_os_string();
+            tmp_name.push(".tmp");
+            let tmp = PathBuf::from(tmp_name);
+            let result = std::fs::write(&tmp, &json).and_then(|()| std::fs::rename(&tmp, path));
+            match result {
+                Ok(()) => *written = version,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    tracing::warn!("写入客户端 Key 文件失败: {}", e);
+                }
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(write_snapshot);
+            }
+            _ => write_snapshot(),
         }
     }
 
@@ -660,20 +676,26 @@ impl ClientKeyManager {
     /// 成功结算时累计用量；内部压缩轮次保留用量但不重复计次。
     pub fn record_usage(&self, usage: &UsageRecord, count_call: bool) {
         let mut inner = self.inner.write();
-        if let Some(entry) = inner.entries.get_mut(&usage.key_id) {
-            if count_call {
-                entry.total_successful_calls = entry.total_successful_calls.saturating_add(1);
+        let found = match inner.entries.get_mut(&usage.key_id) {
+            Some(entry) => {
+                if count_call {
+                    entry.total_successful_calls = entry.total_successful_calls.saturating_add(1);
+                }
+                entry.total_input_tokens += usage.input_tokens;
+                entry.total_output_tokens += usage.output_tokens;
+                entry.total_cache_creation_tokens += usage.cache_creation_tokens;
+                entry.total_cache_read_tokens += usage.cache_read_tokens;
+                if usage.credits.is_finite() && usage.credits > 0.0 {
+                    entry.total_credits += usage.credits;
+                }
+                entry.last_used_at = Some(Utc::now().to_rfc3339());
+                true
             }
-            entry.total_input_tokens += usage.input_tokens;
-            entry.total_output_tokens += usage.output_tokens;
-            entry.total_cache_creation_tokens += usage.cache_creation_tokens;
-            entry.total_cache_read_tokens += usage.cache_read_tokens;
-            if usage.credits.is_finite() && usage.credits > 0.0 {
-                entry.total_credits += usage.credits;
-            }
-            entry.last_used_at = Some(Utc::now().to_rfc3339());
+            None => false,
+        };
+        if found {
+            self.persist(inner);
         }
-        self.persist(inner);
     }
 
     pub fn record_successful_call(&self, id: u64) {
@@ -1351,7 +1373,24 @@ mod tests {
             "较旧的快照不得覆盖最新快照"
         );
         assert_eq!(reloaded.total_input_tokens, in_memory.total_input_tokens);
+        let mut tmp_name = path.as_os_str().to_os_string();
+        tmp_name.push(".tmp");
+        assert!(!PathBuf::from(tmp_name).exists(), "原子替换后不应残留临时文件");
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Key 不存在（如免鉴权模式的 key_id=0 或已删除 Key）时，record_usage 不应无故写盘。
+    #[test]
+    fn record_usage_skips_persist_when_key_missing() {
+        let path =
+            std::env::temp_dir().join(format!("client-key-missing-{}.json", uuid::Uuid::new_v4()));
+        let manager = ClientKeyManager::load(&path).unwrap();
+        assert!(!path.exists());
+
+        manager.record_usage(&usage(0, 100, 50, 0, 0, 1.0), true);
+        manager.record_usage(&usage(999, 100, 50, 0, 0, 1.0), true);
+        assert!(!path.exists(), "未命中任何条目时不应生成文件");
+        assert_eq!(*manager.save_lock.lock(), 0);
     }
 
     #[test]

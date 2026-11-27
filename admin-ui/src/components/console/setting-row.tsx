@@ -178,6 +178,7 @@ export function SettingNumber({
   onCommit,
   min,
   max,
+  step,
   unit,
   pending,
   saved,
@@ -193,6 +194,7 @@ export function SettingNumber({
   onCommit: (next: number) => void
   min: number
   max: number
+  step?: number | 'any'
   unit?: string
   pending?: boolean
   /** 该字段刚保存成功（由 useFieldSaver 按字段给出） */
@@ -206,6 +208,21 @@ export function SettingNumber({
   const display = toDisplay(value)
   const [draft, setDraft] = useState(String(display))
   const [invalid, setInvalid] = useState(false)
+  const wasPending = useRef(false)
+  const invalidTimer = useRef<number | null>(null)
+
+  const flashInvalid = () => {
+    setInvalid(true)
+    if (invalidTimer.current != null) window.clearTimeout(invalidTimer.current)
+    invalidTimer.current = window.setTimeout(() => setInvalid(false), 1200)
+  }
+
+  useEffect(
+    () => () => {
+      if (invalidTimer.current != null) window.clearTimeout(invalidTimer.current)
+    },
+    [],
+  )
 
   // 外部值变化（他处修改 / 刷新）时同步草稿
   useEffect(() => {
@@ -213,15 +230,37 @@ export function SettingNumber({
     setInvalid(false)
   }, [display])
 
-  const commit = () => {
-    const n = Number(draft)
-    if (!Number.isFinite(n) || n < min || n > max) {
-      setInvalid(true)
-      setDraft(String(display))
-      window.setTimeout(() => setInvalid(false), 1200)
+  // 服务端拒绝或落盘失败时 display 不会变，需在保存结束且未成功时把草稿回退为当前生效值
+  useEffect(() => {
+    if (pending) {
+      wasPending.current = true
       return
     }
-    if (n === display) return
+    if (wasPending.current) {
+      wasPending.current = false
+      if (!saved) {
+        setDraft(String(display))
+        flashInvalid()
+      }
+    }
+  }, [pending, saved, display])
+
+  const commit = () => {
+    const trimmed = draft.trim()
+    if (trimmed === '') {
+      setDraft(String(display))
+      return
+    }
+    const n = Number(trimmed)
+    if (!Number.isFinite(n) || n < min || n > max) {
+      flashInvalid()
+      setDraft(String(display))
+      return
+    }
+    if (n === display) {
+      setDraft(String(display))
+      return
+    }
     onCommit(fromDisplay(n))
   }
 
@@ -238,6 +277,7 @@ export function SettingNumber({
               disabled={disabled || pending}
               onClick={() => {
                 if (display !== p) onCommit(fromDisplay(p))
+                else setDraft(String(p))
               }}
             >
               {p}
@@ -250,6 +290,7 @@ export function SettingNumber({
           type="number"
           min={min}
           max={max}
+          step={step}
           value={draft}
           disabled={disabled || pending}
           onChange={(e) => setDraft(e.target.value)}
