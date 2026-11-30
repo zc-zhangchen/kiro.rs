@@ -5,3 +5,4 @@ pub mod cache_hit;
 pub mod config;
 pub mod custom_headers;
 pub mod custom_models;
+pub mod refusal_fallback;
