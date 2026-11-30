@@ -5654,6 +5654,37 @@ impl MultiTokenManager {
         self.account_throttle_hit_window_secs.load(Ordering::Relaxed)
     }
 
+    /// 校验账号级 429 限流配置的参数范围（单一真源，供管理接口与运行时共用）
+    pub fn validate_account_throttle_config(
+        cooldown_secs: Option<u64>,
+        min_hits: Option<u32>,
+        retry_delay_ms: Option<u64>,
+        hit_window_secs: Option<u64>,
+    ) -> Result<(), String> {
+        if let Some(secs) = cooldown_secs {
+            // 限定一个合理范围：1 秒到 24 小时
+            if !(1..=86_400).contains(&secs) {
+                return Err(format!("冷却时长必须在 1..=86400 秒内: {}", secs));
+            }
+        }
+        if let Some(hits) = min_hits {
+            if !(1..=100).contains(&hits) {
+                return Err(format!("触发冷却的 429 次数必须在 1..=100 内: {}", hits));
+            }
+        }
+        if let Some(delay) = retry_delay_ms {
+            if delay > 60_000 {
+                return Err(format!("重试退避必须在 0..=60000 毫秒内: {}", delay));
+            }
+        }
+        if let Some(window) = hit_window_secs {
+            if !(1..=3_600).contains(&window) {
+                return Err(format!("429 命中窗口必须在 1..=3600 秒内: {}", window));
+            }
+        }
+        Ok(())
+    }
+
     /// 设置账号级 429 限流配置（Admin API）
     ///
     /// 任一参数传 `None` 表示不修改该字段。
@@ -5666,27 +5697,13 @@ impl MultiTokenManager {
         retry_delay_ms: Option<u64>,
         hit_window_secs: Option<u64>,
     ) -> anyhow::Result<()> {
-        if let Some(secs) = cooldown_secs {
-            // 限定一个合理范围：1 秒到 24 小时
-            if !(1..=86_400).contains(&secs) {
-                anyhow::bail!("冷却时长必须在 1..=86400 秒内: {}", secs);
-            }
-        }
-        if let Some(hits) = min_hits {
-            if !(1..=100).contains(&hits) {
-                anyhow::bail!("触发冷却的 429 次数必须在 1..=100 内: {}", hits);
-            }
-        }
-        if let Some(delay) = retry_delay_ms {
-            if delay > 60_000 {
-                anyhow::bail!("重试退避必须在 0..=60000 毫秒内: {}", delay);
-            }
-        }
-        if let Some(window) = hit_window_secs {
-            if !(1..=3_600).contains(&window) {
-                anyhow::bail!("429 命中窗口必须在 1..=3600 秒内: {}", window);
-            }
-        }
+        Self::validate_account_throttle_config(
+            cooldown_secs,
+            min_hits,
+            retry_delay_ms,
+            hit_window_secs,
+        )
+        .map_err(anyhow::Error::msg)?;
 
         let _update_guard = self.runtime_config_update_lock.lock();
 

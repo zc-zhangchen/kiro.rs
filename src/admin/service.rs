@@ -2706,7 +2706,7 @@ impl AdminService {
                 active_sessions: stats.active_sessions,
             }
         } else {
-            let cfg = self.token_manager.config().refusal_fallback.clone();
+            let cfg = self.token_manager.latest_config().refusal_fallback.clone();
             RefusalFallbackConfigResponse {
                 enabled: cfg.enabled,
                 models: cfg.models,
@@ -2730,7 +2730,7 @@ impl AdminService {
             .refusal_fallback
             .as_ref()
             .map(RefusalFallbackManager::config)
-            .unwrap_or_else(|| self.token_manager.config().refusal_fallback.clone());
+            .unwrap_or_else(|| self.token_manager.latest_config().refusal_fallback.clone());
 
         let next = RefusalFallbackManager::sanitized_config(RefusalFallbackConfig {
             enabled: req.enabled.unwrap_or(current.enabled),
@@ -3528,30 +3528,13 @@ impl AdminService {
                 "至少提供一个配置字段".to_string(),
             ));
         }
-        if let Some(secs) = req.cooldown_secs.filter(|s| !(1..=86_400).contains(s)) {
-            return Err(AdminServiceError::InvalidCredential(format!(
-                "冷却时长必须在 1..=86400 秒内: {}",
-                secs
-            )));
-        }
-        if let Some(hits) = req.min_hits.filter(|h| !(1..=100).contains(h)) {
-            return Err(AdminServiceError::InvalidCredential(format!(
-                "触发冷却的 429 次数必须在 1..=100 内: {}",
-                hits
-            )));
-        }
-        if let Some(delay) = req.retry_delay_ms.filter(|d| *d > 60_000) {
-            return Err(AdminServiceError::InvalidCredential(format!(
-                "重试退避必须在 0..=60000 毫秒内: {}",
-                delay
-            )));
-        }
-        if let Some(window) = req.hit_window_secs.filter(|w| !(1..=3_600).contains(w)) {
-            return Err(AdminServiceError::InvalidCredential(format!(
-                "429 命中窗口必须在 1..=3600 秒内: {}",
-                window
-            )));
-        }
+        MultiTokenManager::validate_account_throttle_config(
+            req.cooldown_secs,
+            req.min_hits,
+            req.retry_delay_ms,
+            req.hit_window_secs,
+        )
+        .map_err(AdminServiceError::InvalidCredential)?;
 
         self.token_manager
             .set_account_throttle_config(
@@ -7189,13 +7172,20 @@ mod concurrency_limit_tests {
         assert_eq!(cred["sourceChannel"], "初始渠道", "写盘失败后应恢复其它可编辑字段");
 
         // 3. 账号级 429 配置：参数越界返回 400，写盘失败返回 500 并回滚内存值
-        let invalid_throttle = crate::admin::handlers::set_account_throttle_config(
-            State(state.clone()),
-            Json(serde_json::from_value(json!({"minHits": 0})).unwrap()),
-        )
-        .await
-        .into_response();
-        assert_eq!(invalid_throttle.status(), StatusCode::BAD_REQUEST);
+        for invalid in [
+            json!({"cooldownSecs": 0}),
+            json!({"minHits": 0}),
+            json!({"retryDelayMs": 60_001}),
+            json!({"hitWindowSecs": 3_601}),
+        ] {
+            let resp = crate::admin::handlers::set_account_throttle_config(
+                State(state.clone()),
+                Json(serde_json::from_value(invalid.clone()).unwrap()),
+            )
+            .await
+            .into_response();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{invalid}");
+        }
 
         let persist_fail_throttle = crate::admin::handlers::set_account_throttle_config(
             State(state.clone()),
@@ -7205,5 +7195,18 @@ mod concurrency_limit_tests {
         .into_response();
         assert_eq!(persist_fail_throttle.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(state.service.get_account_throttle_config().min_hits, 1);
+
+        // 4. 未挂载 RefusalFallbackManager 时也从 latest_config 读回最新配置
+        let mem_state = admin_state();
+        let updated_fb = crate::admin::handlers::set_refusal_fallback_config(
+            State(mem_state.clone()),
+            Json(serde_json::from_value(json!({"enabled": true, "sessionTtlSecs": 600})).unwrap()),
+        )
+        .await
+        .into_response();
+        assert_eq!(updated_fb.status(), StatusCode::OK);
+        let fb_json = body_json(updated_fb).await;
+        assert_eq!(fb_json["enabled"], true);
+        assert_eq!(fb_json["sessionTtlSecs"], 600);
     }
 }

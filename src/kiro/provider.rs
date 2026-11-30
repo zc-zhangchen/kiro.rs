@@ -579,6 +579,7 @@ impl KiroProvider {
                         self.token_manager
                             .report_failure_for_request(ctx.id, None, group);
                     }
+                    drop(ctx);
                     last_error = Some(e.into());
                     if attempt + 1 < max_retries {
                         sleep(Self::retry_delay(attempt)).await;
@@ -1055,6 +1056,7 @@ impl KiroProvider {
                             .report_failure_for_request(ctx.id, model.as_deref(), group);
                     }
 
+                    drop(ctx);
                     last_error = Some(e.into());
                     if attempt + 1 < max_retries {
                         sleep(Self::retry_delay(attempt)).await;
