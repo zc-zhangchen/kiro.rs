@@ -751,6 +751,8 @@ impl KiroProvider {
                         Some(&body),
                         attempt_start,
                     );
+                    // 上游响应体已读完，退避睡眠前先释放本轮并发守卫，不白占在途槽位
+                    drop(ctx);
                     if delay_ms > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                     }
@@ -821,6 +823,7 @@ impl KiroProvider {
                 } else {
                     Some(anyhow::anyhow!("MCP 请求失败: {} {}", status, body))
                 };
+                drop(ctx);
                 if attempt + 1 < max_retries {
                     // 429 限流用更长退避；408/5xx 仍用通用快速退避
                     let delay = if status.as_u16() == 429 {
@@ -859,6 +862,7 @@ impl KiroProvider {
                 Some(&body),
                 attempt_start,
             );
+            drop(ctx);
             last_error = Some(anyhow::anyhow!("MCP 请求失败: {} {}", status, body));
             if attempt + 1 < max_retries {
                 sleep(Self::retry_delay(attempt)).await;
@@ -1320,6 +1324,8 @@ impl KiroProvider {
                                 Some(&body),
                                 attempt_start,
                             );
+                            // 上游响应体已读完，退避睡眠前先释放本轮并发守卫，不白占在途槽位
+                            drop(ctx);
                             if delay_ms > 0 {
                                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
                                     .await;
@@ -1464,6 +1470,7 @@ impl KiroProvider {
                         body
                     ))
                 };
+                drop(ctx);
                 if attempt + 1 < max_retries {
                     // 429 限流用更长退避给账号配额恢复时间；408/5xx 仍用通用快速退避
                     let delay = if status.as_u16() == 429 {
@@ -1497,6 +1504,7 @@ impl KiroProvider {
                 sink, attempt, ctx.id, endpoint_name, Some(status.as_u16()),
                 outcome::UNKNOWN, Some(&body), attempt_start,
             );
+            drop(ctx);
             last_error = Some(anyhow::anyhow!(
                 "{} API 请求失败: {} {}",
                 api_type,

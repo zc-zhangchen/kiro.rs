@@ -3528,6 +3528,30 @@ impl AdminService {
                 "至少提供一个配置字段".to_string(),
             ));
         }
+        if let Some(secs) = req.cooldown_secs.filter(|s| !(1..=86_400).contains(s)) {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "冷却时长必须在 1..=86400 秒内: {}",
+                secs
+            )));
+        }
+        if let Some(hits) = req.min_hits.filter(|h| !(1..=100).contains(h)) {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "触发冷却的 429 次数必须在 1..=100 内: {}",
+                hits
+            )));
+        }
+        if let Some(delay) = req.retry_delay_ms.filter(|d| *d > 60_000) {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "重试退避必须在 0..=60000 毫秒内: {}",
+                delay
+            )));
+        }
+        if let Some(window) = req.hit_window_secs.filter(|w| !(1..=3_600).contains(w)) {
+            return Err(AdminServiceError::InvalidCredential(format!(
+                "429 命中窗口必须在 1..=3600 秒内: {}",
+                window
+            )));
+        }
 
         self.token_manager
             .set_account_throttle_config(
@@ -3537,7 +3561,7 @@ impl AdminService {
                 req.retry_delay_ms,
                 req.hit_window_secs,
             )
-            .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
+            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
 
         Ok(self.get_account_throttle_config())
     }
@@ -7163,5 +7187,23 @@ mod concurrency_limit_tests {
         let cred = credential_json(&state);
         assert_eq!(cred["maxConcurrency"], 3, "写盘失败后应恢复原并发上限");
         assert_eq!(cred["sourceChannel"], "初始渠道", "写盘失败后应恢复其它可编辑字段");
+
+        // 3. 账号级 429 配置：参数越界返回 400，写盘失败返回 500 并回滚内存值
+        let invalid_throttle = crate::admin::handlers::set_account_throttle_config(
+            State(state.clone()),
+            Json(serde_json::from_value(json!({"minHits": 0})).unwrap()),
+        )
+        .await
+        .into_response();
+        assert_eq!(invalid_throttle.status(), StatusCode::BAD_REQUEST);
+
+        let persist_fail_throttle = crate::admin::handlers::set_account_throttle_config(
+            State(state.clone()),
+            Json(serde_json::from_value(json!({"minHits": 3, "retryDelayMs": 500})).unwrap()),
+        )
+        .await
+        .into_response();
+        assert_eq!(persist_fail_throttle.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(state.service.get_account_throttle_config().min_hits, 1);
     }
 }

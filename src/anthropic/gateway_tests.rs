@@ -2777,3 +2777,42 @@ async fn refusal_fallback_admin_config_api_validates_persists_and_hot_reloads() 
     server.abort();
     std::fs::remove_file(&path).unwrap();
 }
+
+#[tokio::test]
+async fn gateway_refusal_fallback_streaming_succeeds_under_max_concurrency_one() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let mut cfg = Config::default();
+    cfg.account_concurrency_limit_enabled = true;
+    cfg.account_concurrency_limit = 1;
+    let f = fixture_with_config(Mode::RefusalFallbackCyber, cfg).await;
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 900,
+        ..Default::default()
+    });
+    let state = f.state.clone().with_refusal_fallback(Some(mgr));
+    let provider = state.kiro_provider.as_ref().unwrap().clone();
+
+    let payload = json!({
+        "model": "claude-opus-5.5",
+        "max_tokens": 1024,
+        "stream": true,
+        "thinking": { "type": "adaptive" },
+        "output_config": { "effort": "high" },
+        "messages": [{ "role": "user", "content": "turn under limit=1" }]
+    });
+    let resp = post_messages(
+        axum::extract::State(state),
+        Extension(key()),
+        Json(serde_json::from_value(payload).unwrap()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sse = body_string(resp).await;
+    assert!(
+        sse.contains("Fallback answer from 4.8"),
+        "maxConcurrency=1 下流式拒答回退应释放首轮守卫并成功回退: {sse}"
+    );
+    assert_eq!(provider.token_manager().get_in_flight(1), 0);
+}

@@ -1749,6 +1749,9 @@ fn create_sse_stream(
                                                 refusal = %refusal_text,
                                                 "流式请求命中内容过滤拒答（未输出可见正文），自动回退至目标模型"
                                             );
+                                            // 首轮上游流已结束（EOF），先释放其并发守卫，避免单凭据 maxConcurrency=1
+                                            // 或在途恰好触顶时回退请求误判并发已满。
+                                            settlement._in_flight = None;
                                             match provider
                                                 .call_api_stream(
                                                     &prepared.request_body,
