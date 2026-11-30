@@ -46,20 +46,21 @@ Telegram 讨论群组：[kiro.rs](https://t.me/+SXAjVkZDWFUyMWVl)
 - 流式和非流式响应：支持 Anthropic SSE 与 OpenAI SSE 事件格式。
 - **多凭据管理**：OAuth、Builder ID、Social、Enterprise / IdC、企业 SSO（Microsoft Entra ID / Azure AD）、Kiro API Key。
 - 自动 token 刷新：支持刷新后回写 `credentials.json`。
-- **多凭据调度**：`priority` 固定优先级和 `balanced` 均衡分配。
-- **故障转移**：凭据失败、额度用尽、账号级 429 限流冷却、token 失效强制刷新。
+- **多凭据调度与本地限流**：支持 `priority` 固定优先级和 `balanced` 均衡分配；支持单账号 RPM 限流与单账号并发上限（支持凭据级 `maxConcurrency` 覆盖与按在途比例避让），本地限流在日志中独立标为 `local_rate_limited`。
+- **故障转移与拒答兜底**：凭据失败、额度用尽、账号级 429 冷却（支持 `accountThrottleMinHits` 累计多次命中才冷却）、token 失效强制刷新，以及可选的 `CONTENT_FILTERED` 拒答自动回退（`refusalFallback`）与 `stop_details` 透传。
 - **profileArn 策略**：流式端点与 MCP（WebSearch）按账号类型注入真实 ARN 或 Builder ID 占位 ARN；用量类调用跳过占位 ARN。
-- **可切换上游域名**：对话 / MCP 可发往 `q.{region}.amazonaws.com`（默认）或新版 Kiro 客户端使用的 `runtime.{region}.kiro.dev`，Admin 面板热切换。
+- **可切换上游域名**：对话 / MCP 可发往 `q.{region}.amazonaws.com`（默认）或新版 Kiro 客户端使用的 `runtime.{region}.kiro.dev`（管理接口同步切换 `management` 域），Admin 面板热切换。
 - **端点抽象**：按凭据选择 `ide` 或 `cli` endpoint。
-- **工具调用**：支持 `tool_use` / `tool_result` 配对、工具名缩短与反向映射。
-- **Thinking / Reasoning 兼容**：支持 `thinking.type=enabled` / `adaptive`、Claude Code 默认 thinking 请求、Kiro 原生 `reasoningContentEvent` 到 Anthropic thinking / signature / redacted thinking 事件的转换。
+- **工具调用**：支持 `tool_use` / `tool_result` 配对、历史 ID 兼容映射、孤立 `tool_result` 过滤、工具名缩短与反向映射，以及 Claude Code `ToolSearch` 结构化 `tool_reference` 透传。
+- **Thinking / Reasoning 兼容**：支持 `thinking.type=enabled` / `adaptive`、Claude Code 默认 thinking 请求、Kiro 原生 `reasoningContentEvent` 到 Anthropic / OpenAI 流式原生推理事件的转换，以及请求日志三段式思考一致性追踪。
 - **WebSearch**：支持纯 `web_search` 请求和混合工具场景下的本地 agentic web_search loop。
 - **图像处理**：入站图片按环境变量自动缩放 / 重编码，降低 AWS Q 单字段大小限制导致的 400 风险。
-- **Prompt cache 计量**：模拟 Anthropic cache_control 的 `cache_creation` / `cache_read` token 统计。
-- **用量统计**：按客户端 Key、模型、凭据、日期聚合 input/output/cache token 和 credits。
-- **请求链路追踪**：SQLite `traces.db`，记录成功 / 失败请求、尝试链路和错误类型。
-- 客户端 Key 分发：Admin 面板生成 `sk-...` Key，支持独立启停、轮换、分组、统计，以及按积分或有效调用次数计费；鉴权不强制 Key 前缀。
-- **Admin UI**：概览、凭据管理、客户端 Key、请求日志四个主视图。
+- **Prompt cache 计量与命中率区间**：模拟 Anthropic `cache_control` 的 `cache_creation` / `cache_read` token 统计，支持可选的缓存命中率区间及客户端 Key 级覆盖（`inherit` / `off` / `custom`）。
+- **用量统计与预付成本账本**：按客户端 Key、模型、凭据、日期聚合 input/output/cache token 和 credits；可选启用 `costTrackingEnabled`（独立 SQLite `costs.db`）核算预付采购分摊与到期损失。
+- **请求链路追踪**：SQLite `traces.db`，记录成功 / 失败请求、尝试链路、错误类型、思考一致性和 `stop_reason` / 拒答回退详情。
+- **状态文件安全写盘**：`config.json`、`credentials.json`、`client_api_keys.json`、`groups.json`、`proxy_pool.json` 统一采用原子写盘（`fsync` + `rename`）并保留原文件权限；损坏文件自动隔离备份，权限/I/O 异常保留原文件不动。
+- 客户端 Key 分发：Admin 面板生成 `sk-...` Key，支持独立启停、轮换、分组、缓存命中率覆盖、统计，以及按积分或有效调用次数计费；鉴权不强制 Key 前缀。
+- **Admin UI**：概览、凭据管理、账号分组、客户端 Key、账号成本、请求日志与系统设置视图。
 - 代理能力：全局代理、凭据级代理、代理池、健康检查、轮询分配、在用代理自动检测与不可用时自动轮换。
 - **在线更新**：从 GitHub Release / Docker Hub 拉取新版本，支持镜像定时自动更新与手动回退。
 - **多平台发布**：GitHub Release 构建 Windows、Linux、macOS 和 Docker Hub 多架构镜像。
@@ -77,6 +78,7 @@ ports:
   - "8990:8990"
 volumes:
   - ./data/:/app/config/
+stop_grace_period: 60s
 ```
 
 部署：
@@ -124,7 +126,7 @@ docker compose logs --tail=200 kiro-rs
 指定镜像版本：
 
 ```bash
-KIRO_RS_IMAGE=zyphrzero/kiro-rs:0.7.3 docker compose up -d
+KIRO_RS_IMAGE=zyphrzero/kiro-rs:0.9.11 docker compose up -d
 ```
 
 ### 下载二进制
@@ -248,7 +250,7 @@ curl http://127.0.0.1:8990/v1/chat/completions \
   }'
 ```
 
-`stream: true` 会复用 Anthropic 的实时流式链路，将正文分片转换为 `choices[0].delta.content`，工具参数分片转换为 `delta.tool_calls[].function.arguments`；正常结束时发送最终用量、结束原因和 `[DONE]`。流中错误会返回错误事件，不伪装成正常完成。需要完整参数改写的旧工具兼容模式仍存在缓冲边界，见「Tool Use」。
+`stream: true` 会复用 Anthropic 的实时流式链路，将正文分片转换为 `choices[0].delta.content`，上游原生 `reasoningContentEvent` 实时透传为 `delta.reasoning_content`（当客户端显式传入 `reasoning_effort: "none"` 时严格抑制推理内容透出），工具参数分片转换为 `delta.tool_calls[].function.arguments`，并转发 SSE ping 注释保活；正常结束时发送最终用量、结束原因和 `[DONE]`。流中错误会返回错误事件，不伪装成正常完成。需要完整参数改写的旧工具兼容模式仍存在缓冲边界，见「Tool Use」。
 
 测试流式显示时，使用 `curl -N` 并将请求中的 `stream` 改为 `true`，避免客户端自身缓存输出；网关也发送 `X-Accel-Buffering: no`。SSE 事件与 TCP 包不是一一对应关系，不能仅凭 TCP 包数量判断是否流式；若上游暂时没有正文、只在推理，或最终只提供一个正文片段，网关不会凭空制造文本增量。外层代理还需允许 SSE 透传、关闭响应缓冲。
 
@@ -318,19 +320,22 @@ codex
 | 路径 | 说明 |
 |---|---|
 | `/admin` | 嵌入式 Web 管理界面 |
-| `/api/admin/credentials` | 凭据列表、新增、编辑、删除 |
+| `/api/admin/credentials` | 凭据列表、新增、编辑（含 `maxConcurrency`）、删除、批量导入与导出 |
+| `/api/admin/credentials/{id}/max-concurrency` | 单独设置凭据并发上限（`null` 跟随全局、`0` 不限制、正整数自定义） |
 | `/api/admin/credentials/{id}/balance` | 查询单个凭据订阅 / 用量 |
 | `/api/admin/credentials/{id}/models` | 查询该凭据上游实际可用模型 |
 | `/api/admin/models` | 使用账号池当前选中的可用凭据实时查询模型 |
 | `/api/admin/models/test` | 对指定模型发送真实的最小化请求并返回响应、耗时和 credit |
-| `/api/admin/client-keys` | 客户端 Key 管理 |
-| `/api/admin/stats/*` | 用量统计 |
-| `/api/admin/traces` | 请求链路追踪查询 |
+| `/api/admin/groups` | 账号分组管理 |
+| `/api/admin/client-keys` | 客户端 Key 管理（含分组、计费模式与缓存命中率覆盖） |
+| `/api/admin/costs/*` | 预付账号采购批次管理与成本报表导出（需开启 `costTrackingEnabled`） |
+| `/api/admin/stats/*` | 用量统计与凭据实时活跃度（含 `inFlight` 在途数） |
+| `/api/admin/traces` | 请求链路追踪查询（支持思考异常、拒答与换号筛选） |
 | `/api/admin/proxy-pool` | 代理池 |
 | `/api/admin/proxy-pool/check-all` | 一轮完整巡检：检测在用代理、健康探测、凭据代理轮换 |
 | `/api/admin/proxy-pool/rotate` | 按当前代理池状态立即轮换凭据代理（不重新探测） |
 | `/api/admin/config/proxy-failover` | 代理自动轮换与直连回退开关 |
-| `/api/admin/config/*` | 运行时配置（含 `GET/PUT /api/admin/config/api-domain` 上游域名） |
+| `/api/admin/config/*` | 运行时配置热更新（`api-domain`、`load-balancing`、`account-throttle`、`account-rpm-limit`、`account-concurrency-limit`、`refusal-fallback`、`cache-metering`、`quota-alerts`、`tool-compatibility` 等） |
 | `/api/admin/auth/*` | Social / IdC 登录流程 |
 | `/api/admin/system/update/*` | 在线更新、回退、版本检查 |
 
@@ -386,6 +391,8 @@ Admin API 鉴权同样支持：
 | `accountRpmLimitEnabled` / `accountRpmLimit` | `false` / `60` | 单账号每分钟请求数上限（60 秒滑动窗口），见「负载均衡与故障转移」 |
 | `accountConcurrencyLimitEnabled` / `accountConcurrencyLimit` | `false` / `5` | 单账号同时进行中的请求数上限；凭据可用 `maxConcurrency` 单独覆盖 |
 | `modelApi429RetryEnabled` | `true` | 无需换号的容量类模型 API 429 是否由中转自动重试 |
+| `refusalFallback` | 关闭（预置 `claude-opus-5.5 -> claude-opus-4.8`，`sessionTtlSecs: 900`） | 上游 `CONTENT_FILTERED` 拒答自动回退与会话粘性配置，见下方「内容过滤拒答自动回退」 |
+| `quotaResetRecoveryEnabled` | `false` | 跨过月度重置时间 `nextResetAt` 且恢复可用额度时，是否自动重新启用 `QuotaExceeded` 凭据 |
 | `suspendedDetectionEnabled` | `true` | 是否识别 403 账号封禁文案（`suspended` + `locked your account`）并立即禁用该凭据、不参与自愈 |
 | `selfHealEnabled` | `true` | 全部凭据被自动禁用时是否重置失败计数并重新启用（自愈） |
 | `selfHealMinIntervalSecs` | `300` | 两次自愈的最小冷却间隔（秒），打断持续 403 死循环的关键 |
@@ -433,7 +440,7 @@ KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS=1800 ./kiro-rs
 
 **统计口径：**
 
-- 所有已禁用账号均排除；启用 overage 的账号仍正常参与。
+- 手动禁用、封禁及 Token 失效等账号排除在统计外；因 `QuotaExceeded`（运行时 402 自动禁用或管理端「一键超额」）暂停调度的账号，在本计费周期重置前继续将其禁用后确认的已用/总额度计入池告警与阈值统计（跨过 `nextResetAt` 且未开启自动恢复后自动退出新周期统计）。启用 overage 的账号仍正常参与。
 - 仅计算 CREDIT 项的订阅额度、有效试用和有效奖励额度及其对应消耗，不计超额付费额度。整体使用率为汇总已用 / 汇总额度，不平均账号百分比。
 - 消息包含触发账号或池整体信息、账号池概况、两组配置阈值并集的累计人数、overage 已开启和未知数量，并说明达到 100% 不一定无法继续使用。
 - 只使用同一完整后台刷新轮次的结果；失败不会复用旧缓存充当本轮成功。缺失、失败、过期、额度无效均单独列出；存在此类账号时暂停整体判断，正常账号仍可触发单账号告警。
@@ -595,7 +602,10 @@ KIRO_API_KEY=ksk_xxx ./kiro-rs
 | `startUrl` | Enterprise IAM Identity Center Start URL |
 | `tokenEndpoint` / `issuerUrl` / `scopes` | 企业 SSO（Entra ID / Azure AD）专用：IdP 刷新端点 / OIDC issuer（备注）/ 已授权 scope（需含 `offline_access`） |
 | `profileArn` | 真实 profile ARN 或已知固定 ARN；通常由程序维护 |
-| `priority` | 数字越小优先级越高 |
+| `priority` | 数字越小优先级越高（开启优先级反转后数字越大越优先） |
+| `loadFactor` | `balanced` 均衡负载模式的权重因子（默认 `10`） |
+| `maxConcurrency` | 凭据级并发上限覆盖：缺省/`null` 跟随全局，`0` 表示不限制，正整数（`1–10000`）自定义上限 |
+| `groups` | 凭据所属账号分组列表，用于按客户端 Key 隔离调度 |
 | `region` | 凭据级 Region，兼容旧配置 |
 | `authRegion` | 凭据级 token 刷新 Region |
 | `apiRegion` | 凭据级 API 请求 Region |
@@ -606,6 +616,7 @@ KIRO_API_KEY=ksk_xxx ./kiro-rs
 | `proxyAutoAssigned` | 当前代理状态是否由自动轮换设置；由程序维护，手动改代理时清除 |
 | `proxyTemporaryDirect` | 是否因代理不可用而临时直连；保留原代理及认证，恢复后自动切回 |
 | `disabled` | 是否禁用 |
+| `quotaExceededAt` | 最近一次因 `QuotaExceeded` 禁用的时间戳（RFC3339），由程序维护 |
 | `kiroApiKey` | `ksk_*` Kiro API Key |
 | `endpoint` | `ide` 或 `cli`，未填使用 `config.defaultEndpoint` |
 
@@ -720,7 +731,27 @@ Kiro 上游可能返回原生 `reasoningContentEvent`。`kiro-rs` 会把它转�
 
 结束原因优先采用上游 `metadataEvent.stopReason`。只有 thinking 的响应不会被自动改写成 `max_tokens`，也不会补造空格正文；真实的输出上限仍按上游事件报告。
 
-上游返回 `CONTENT_FILTERED` 时按拒答处理：Anthropic 响应 `stop_reason` 为 `refusal`（Chat Completions 为 `content_filter`，Responses 为 `incomplete`）。它表示 Kiro 上游终止了生成，不表示客户端用完了输出 Token，也不会被后续的 `max_tokens` 或上下文窗口事件覆盖。
+上游返回 `CONTENT_FILTERED` 时按拒答处理：Anthropic 响应 `stop_reason` 为 `refusal` 并透传标准 `stop_details`（`type: "refusal"` 及可选 `category`、`explanation`，不暴露上游私有字段；Chat Completions 为 `content_filter`，Responses 为 `incomplete`）。它表示 Kiro 上游终止了生成，不表示客户端用完了输出 Token，也不会被后续的 `max_tokens` 或上下文窗口事件覆盖。
+
+### 内容过滤拒答自动回退（`refusalFallback`）
+
+当高严审模型（如 `claude-opus-5.5`）因空分类或 `CYBER` 分类器在尚未向客户端输出任何可见正文或工具调用前触发 `CONTENT_FILTERED` 时，可配置自动回退到常规模型完成作答（总开关默认关闭）：
+
+```json
+{
+  "refusalFallback": {
+    "enabled": true,
+    "models": {
+      "claude-opus-5.5": "claude-opus-4.8"
+    },
+    "sessionTtlSecs": 900
+  }
+}
+```
+
+- **安全边界**：仅对裸拒答（空分类）或 `CYBER` 且尚未吐出可见 `text` / `tool_use` 的请求最多回退 1 次；显式 `BIO` / `CBRN` 等高危分类或已开始输出正文的响应绝不回退。
+- **流式无缝衔接**：若主模型已输出思考块后拒答，流式层会自动闭合当前思考块、释放首轮并发守卫并无缝衔接回退模型输出，覆盖 `/v1/messages`、`/cc/v1/messages`、`web_search` 循环及 OpenAI Chat / Responses 入口。
+- **会话级粘性**：同一会话触发回退后，在 `sessionTtlSecs`（默认 `900` 秒，设为 `0` 关闭粘性）内后续轮次直接路由至回退模型，避免重复撞墙并保住回退模型的 Prompt Cache。可在 Admin UI「系统设置 → 调度策略」或 `GET/PUT /api/admin/config/refusal-fallback` 热更新。
 
 ### 结构化输出（`output_config.format`）
 
@@ -805,23 +836,31 @@ data/
 ├── config.json
 ├── credentials.json
 ├── client_api_keys.json
+├── groups.json
 ├── kiro_stats.json
 ├── kiro_balance_cache.json
 ├── proxy_pool.json
 ├── cache_metering.json
 ├── traces.db
+├── quota_alerts.db
+├── costs.db
 └── usage_log.YYYY-MM-DD.jsonl
 ```
 
 说明：
 
 - `client_api_keys.json`：系统 Key 和 Admin 生成的 `sk-...` 客户端 Key，明文存储，用于鉴权。
+- `groups.json`：账号分组注册表。
 - `kiro_stats.json`：凭据成功 / 失败 / 额度 / 冷却等统计。
 - `kiro_balance_cache.json`：凭据订阅、额度、邮箱等缓存。
 - `proxy_pool.json`：代理池与健康状态。
 - `cache_metering.json`：prompt cache 计量快照，**默认不再读写**（需显式 `cacheMeteringPersistEnabled: true`）。
-- `traces.db`：SQLite 请求链路追踪数据库，WAL 模式。
+- `traces.db`：SQLite 请求链路追踪数据库（WAL 模式），启动时自动幂等补齐新版本字段。
+- `quota_alerts.db`：额度阈值告警配置、去重状态与池冷却记录（SQLite WAL 模式）。
+- `costs.db`：预付账号成本账本与每日分摊检查点（仅在 `costTrackingEnabled: true` 时创建，详见 [docs/ACCOUNT-COSTS.md](docs/ACCOUNT-COSTS.md)）。
 - `usage_log.*.jsonl`：按日滚动请求用量日志。
+
+**状态文件落盘与损坏保护**：`config.json`、`credentials.json`、`client_api_keys.json`、`groups.json`、`proxy_pool.json` 均通过同目录临时文件 `fsync` + `rename` 原子落盘；Unix 下新文件默认 `0600`，覆盖已有文件时继承原文件权限（避免 `0600` 的配置文件退化为 `0644`）。启动加载状态文件遇到 JSON 损坏或非 UTF-8 乱码时，会自动将损坏文件隔离备份为 `<文件名>.corrupt-<时间戳>` 后以空状态继续启动；遇到 `PermissionDenied` 等非内容损坏类 I/O 错误时，保留原文件不动且本次运行不绑定写回路径，防止覆盖完好数据。
 
 `CacheMeter` 会基于 `cache_control` 和会话信息模拟 Anthropic prompt cache 口径，输出互斥的：
 
@@ -949,10 +988,13 @@ JSON 重写的代价线性放大。关闭时启动不读该文件、运行与退
 
 启用 `adminApiKey` 后访问 `/admin`。当前页面：
 
-- 概览：整体请求量、token、模型分布、凭据贡献。
-- 凭据管理：添加、登录、重登、删除、禁用、优先级、余额、模型列表、超额开关、代理绑定。
-- 客户端 Key：创建、编辑、禁用、轮换、删除、分组绑定和重置统计；系统 Key 不可删除但可轮换。
-- 请求日志：查询 `traces.db`，查看失败原因、状态码、凭据尝试链路和 token 用量。
+- 概览：整体请求量、token、模型分布、凭据贡献与缓存统计。
+- 凭据管理：添加、登录、重登、删除、禁用、优先级、负载均衡权重、单凭据并发上限（支持卡片快捷编辑及新增/编辑弹窗配置）、余额、模型列表、超额开关、代理绑定。
+- 账号分组：创建与维护账号分组，配合客户端 Key 实现隔离调度。
+- 客户端 Key：创建、编辑、禁用、轮换、删除、分组绑定、计费模式、缓存命中率覆盖与重置统计；系统 Key 不可删除但可轮换。
+- 账号成本：开启 `costTrackingEnabled: true` 后可管理采购批次、查看单账号/全池使用成本与到期损失并导出报表快照。
+- 请求日志：查询 `traces.db`，查看失败原因、状态码、凭据尝试链路、token 用量来源（含 `adjusted`）、`stop_reason`、拒答回退详情及三段式思考一致性核对（支持「思考异常」「仅拒答」快捷筛选）。
+- 系统设置：上游域名、调度策略（负载均衡、账号级 429 多次命中阈值、拒答回退、单账号 RPM / 并发上限、额度重置自动恢复、自愈治理）、模型与工具兼容模式、Prompt Cache 命中率区间、代理与额度告警、日志治理及在线更新。
 
 凭据管理工具栏提供“隐私”开关，默认关闭，选择会保存在当前浏览器。开启后，卡片、列表及悬浮提示会隐藏邮箱、API Key、代理地址、Profile ARN、分组、来源和自定义备注，搜索内容也会遮蔽；需要显示账号明文的单账号编辑、重登、Token 导入和失败日志入口需先关闭防护。该功能仅用于页面展示脱敏，不修改凭据、接口返回或导出内容，也不替代访问控制；其他页面和管理弹窗不在此开关的保护范围内。
 
@@ -1154,16 +1196,17 @@ git diff --check
 ```text
 .
 ├── src/
-│   ├── anthropic/      # Anthropic API 兼容层
-│   ├── kiro/           # Kiro / Amazon Q 上游、token、endpoint、event-stream
-│   ├── admin/          # Admin API、用量、trace、代理池、在线更新
+│   ├── anthropic/      # Anthropic / OpenAI API 兼容层、流式转换与本地缓存计量
+│   ├── kiro/           # Kiro / Amazon Q 上游、token、调度、endpoint、event-stream
+│   ├── admin/          # Admin API、用量、trace、分组、代理池、额度告警、账号成本、在线更新
 │   ├── admin_ui/       # 嵌入式 Admin UI 静态资源路由
-│   ├── model/          # CLI 参数和 config.json 模型
-│   ├── common/         # 通用鉴权工具
+│   ├── model/          # CLI 参数、config.json、缓存命中区间与拒答回退配置模型
+│   ├── common/         # 通用鉴权工具与状态文件原子读写/损坏隔离
 │   ├── image_resize.rs # 图片缩放与 token 估算
 │   ├── token.rs        # count_tokens 估算和远程 count_tokens 调用
-│   └── main.rs         # 入口
+│   └── main.rs         # 入口与优雅停机排空
 ├── admin-ui/           # React Admin UI
+├── docs/               # 专题文档（如 ACCOUNT-COSTS.md）
 ├── .github/workflows/  # build、docker、release workflows
 ├── docker-compose.yml
 ├── Cargo.toml
