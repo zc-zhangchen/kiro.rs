@@ -1780,6 +1780,16 @@ pub async fn stats_credential_activity(State(state): State<AdminState>) -> impl 
     Json(activity)
 }
 
+/// GET /api/admin/stats/credential-pool-metrics
+/// 获取凭据管理顶部池级 KPI 汇总指标（剩余积分、续航估算、今日消耗、可用总 RPM、调度模式）
+pub async fn stats_credential_pool_metrics(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(
+        state
+            .service
+            .get_credential_pool_metrics(&state.usage_aggregator),
+    )
+}
+
 /// GET /api/admin/stats/timeseries?range=24h|7d|30d&granularity=hour|day&group=...
 pub async fn stats_timeseries(
     State(state): State<AdminState>,

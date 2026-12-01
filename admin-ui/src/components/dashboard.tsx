@@ -84,6 +84,7 @@ import {
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { CredentialCard, profileShortId } from "@/components/credential-card";
+import { CredentialPoolMetricsBar } from "@/components/credential-pool-metrics";
 import { AccountCacheSummary } from "@/components/credential-cache-stats";
 import { useCredentialCacheStats } from "@/hooks/use-stats";
 import type { CredentialDistribution, StatsRange } from "@/types/api";
@@ -118,7 +119,7 @@ import {
 } from "@/hooks/use-credentials";
 import { useUpdateCheck } from "@/hooks/use-update-check";
 import { useFailureStats } from "@/hooks/use-traces";
-import { useCredentialActivity } from "@/hooks/use-stats";
+import { useCredentialActivity, useCredentialPoolMetrics } from "@/hooks/use-stats";
 import { useGroupOptions } from "@/hooks/use-groups";
 import { useRectSelect } from "@/hooks/use-rect-select";
 import {
@@ -173,7 +174,14 @@ import {
   type StateFilter,
 } from "@/components/console/credential-state";
 
-const EMPTY_CREDENTIAL_ACTIVITY: CredentialActivity = { todayCalls: 0, rpm: 0 };
+const EMPTY_CREDENTIAL_ACTIVITY: CredentialActivity = {
+  todayCalls: 0,
+  todayCredits: 0,
+  rpm: 0,
+  rpmSuccess: 0,
+  rpmErrors: 0,
+  recentCredits: 0,
+};
 
 interface DashboardProps {
   onLogout: () => void;
@@ -322,9 +330,9 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     current: 0,
     total: 0,
   });
-  const [balanceMap, setBalanceMap] = useState<Map<number, BalanceResponse>>(
-    new Map(),
-  );
+  const [balanceMap, setBalanceMap] = useState<
+    Map<number, { data: BalanceResponse; updatedAt: number }>
+  >(new Map());
   const [loadingBalanceIds, setLoadingBalanceIds] = useState<Set<number>>(
     new Set(),
   );
@@ -508,6 +516,11 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     isFetching: refreshingActivity,
     refetch: refreshActivity,
   } = useCredentialActivity();
+  const {
+    data: poolMetrics,
+    isPending: loadingPoolMetrics,
+    refetch: refreshPoolMetrics,
+  } = useCredentialPoolMetrics();
   const groupOptions = useGroupOptions();
   const [cacheRange, setCacheRange] = useState<StatsRange>('24h');
   const cacheQuery = useCredentialCacheStats(cacheRange);
@@ -563,7 +576,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     }
     return countByState(
       data?.credentials ?? [],
-      (c) => balanceMap.get(c.id) ?? c.balance,
+      (c) => balanceMap.get(c.id)?.data ?? (!c.balanceStale ? c.balance : undefined),
     );
   }, [data?.stateCounts, data?.credentials, balanceMap]);
 
@@ -594,7 +607,11 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     // 状态筛选：点状态账条某一段时只留该状态的凭据
     if (stateFilter) {
       out = out.filter((c) =>
-        matchesStateFilter(c, balanceMap.get(c.id) ?? c.balance, stateFilter),
+        matchesStateFilter(
+          c,
+          balanceMap.get(c.id)?.data ?? (!c.balanceStale ? c.balance : undefined),
+          stateFilter,
+        ),
       );
     }
     // 字段排序（'manual' 保留服务端顺序）。复制后排序，不修改筛选中间数组。
@@ -809,10 +826,10 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const disabledCredentialCount =
     data?.credentials.filter((c) => c.disabled).length || 0;
 
-  // 已超额且尚未禁用的数量（用于一键超额按钮）
+  // 已超额且尚未禁用的数量（用于一键超额按钮，与后端一致仅统计新鲜余额）
   const quotaExceededCount = (data?.credentials || []).filter((c) => {
     if (c.disabled) return false;
-    const b = balanceMap.get(c.id) || c.balance;
+    const b = balanceMap.get(c.id)?.data ?? (!c.balanceStale ? c.balance : undefined);
     if (!b) return false;
     return b.remaining <= 0 || b.usagePercentage >= 100;
   }).length;
@@ -826,7 +843,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     for (const c of data?.credentials || []) {
       if (c.disabled) continue;
       total += 1;
-      const b = balanceMap.get(c.id) || c.balance;
+      const b = balanceMap.get(c.id)?.data ?? (!c.balanceStale ? c.balance : undefined);
       if (!b) {
         // 还没拉到余额，无法判断 — 视为待定
         unknown += 1;
@@ -859,7 +876,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     }
     const validIds = new Set(data.credentials.map((c) => c.id));
     setBalanceMap((prev) => {
-      const next = new Map<number, BalanceResponse>();
+      const next = new Map<number, { data: BalanceResponse; updatedAt: number }>();
       prev.forEach((v, id) => {
         if (validIds.has(id)) next.set(id, v);
       });
@@ -883,6 +900,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
   const handleRefresh = () => {
     refetch();
     refreshActivity();
+    refreshPoolMetrics();
     cacheQuery.refetch();
     toast.success("已刷新凭据列表");
   };
@@ -1157,9 +1175,10 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
         try {
           const balance = await getCredentialBalance(id);
           s++;
+          const updatedAt = Math.floor(Date.now() / 1000);
           setBalanceMap((prev) => {
             const n = new Map(prev);
-            n.set(id, balance);
+            n.set(id, { data: balance, updatedAt });
             return n;
           });
         } catch {
@@ -1179,6 +1198,9 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       Array.from({ length: Math.min(CONCURRENCY, ids.length) }, () => worker()),
     );
     setQueryingInfo(false);
+    if (s > 0) {
+      queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
+    }
     if (f === 0) toast.success(`查询完成：成功 ${s}/${ids.length}`);
     else toast.warning(`查询完成：成功 ${s} 个，失败 ${f} 个`);
   };
@@ -1191,11 +1213,13 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     });
     try {
       const balance = await getCredentialBalance(id);
+      const updatedAt = Math.floor(Date.now() / 1000);
       setBalanceMap((prev) => {
         const n = new Map(prev);
-        n.set(id, balance);
+        n.set(id, { data: balance, updatedAt });
         return n;
       });
+      queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
       toast.success("余额已刷新");
     } catch (err) {
       toast.error("刷新余额失败: " + (err as Error).message);
@@ -1206,7 +1230,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
         return n;
       });
     }
-  }, []);
+  }, [queryClient]);
 
   const handleBatchVerify = async () => {
     if (selectedIds.size === 0) {
@@ -1361,6 +1385,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
         );
       else toast.warning("未找到已超额凭据（缓存可能已失效）");
       queryClient.invalidateQueries({ queryKey: ["credentials"] });
+      queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
     } catch (err) {
       toast.error("一键超额失败: " + extractErrorMessage(err));
     } finally {
@@ -1405,6 +1430,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
         );
       else toast.info("没有需要操作的凭据");
       queryClient.invalidateQueries({ queryKey: ["credentials"] });
+      queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
     } catch (err) {
       toast.error("一键开启超额失败: " + extractErrorMessage(err));
     } finally {
@@ -1423,7 +1449,7 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     const targets = (data?.credentials || [])
       .filter((c) => {
         if (c.disabled) return false;
-        const b = balanceMap.get(c.id) || c.balance;
+        const b = balanceMap.get(c.id)?.data ?? (!c.balanceStale ? c.balance : undefined);
         if (!b) return true;
         return b.overageCapable === undefined || b.overageCapable === null;
       })
@@ -1446,9 +1472,10 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       try {
         const balance = await getCredentialBalance(id);
         s++;
+        const updatedAt = Math.floor(Date.now() / 1000);
         setBalanceMap((prev) => {
           const n = new Map(prev);
-          n.set(id, balance);
+          n.set(id, { data: balance, updatedAt });
           return n;
         });
       } catch {
@@ -1463,6 +1490,9 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
       setRefreshingOverageProgress({ current: i + 1, total: targets.length });
     }
     setRefreshingOverage(false);
+    if (s > 0) {
+      queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
+    }
     if (f === 0) toast.success(`刷新完成：成功 ${s}/${targets.length}`);
     else toast.warning(`刷新完成：成功 ${s} 个，失败 ${f} 个`);
   };
@@ -1536,10 +1566,12 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
     const cur = loadBalancingData?.mode || "priority";
     const next = cur === "priority" ? "balanced" : "priority";
     setLoadBalancingMode(next, {
-      onSuccess: () =>
+      onSuccess: () => {
+        queryClient.invalidateQueries({ queryKey: ["stats", "credential-pool-metrics"] });
         toast.success(
           `已切换到${next === "priority" ? "优先级模式" : "均衡负载模式"}`,
-        ),
+        );
+      },
       onError: (err) => toast.error(`切换失败: ${extractErrorMessage(err)}`),
     });
   };
@@ -1723,6 +1755,14 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
               </Badge>
             )
           }
+        />
+
+        {/* 顶部凭据池 KPI 概览卡片（每 5 秒随活跃度刷新，全池聚合不受分页影响） */}
+        <CredentialPoolMetricsBar
+          metrics={poolMetrics}
+          loading={loadingPoolMetrics}
+          onToggleLoadBalancing={handleToggleLoadBalancing}
+          togglingLoadBalancing={isSettingMode}
         />
 
         {/* 状态标签条已下移到紧贴列表处（见下方 <StatusStrip />）：
@@ -2527,9 +2567,17 @@ export function Dashboard({ onLogout, embedded = false }: DashboardProps) {
                       selected={selectedIds.has(credential.id)}
                       onToggleSelect={toggleSelect}
                       balance={
-                        balanceMap.get(credential.id) ||
+                        balanceMap.get(credential.id)?.data ||
                         credential.balance ||
                         null
+                      }
+                      balanceUpdatedAt={
+                        balanceMap.get(credential.id)?.updatedAt ??
+                        credential.balanceUpdatedAt
+                      }
+                      balanceStale={
+                        !balanceMap.has(credential.id) &&
+                        Boolean(credential.balanceStale)
                       }
                       loadingBalance={loadingBalanceIds.has(credential.id)}
                       onRefreshBalance={handleRefreshBalance}

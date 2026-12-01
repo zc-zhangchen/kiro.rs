@@ -142,10 +142,12 @@ export interface CredentialStatusItem {
   sourceChannel?: string
   /** 已关联描述与当前值的凭据 metadata。 */
   metadata: CredentialStatusMetadata
-  /** 后端缓存的最近一次余额（5 分钟内） */
+  /** 后端缓存的最近一次余额（可能为新鲜缓存或上次历史缓存） */
   balance?: BalanceResponse
   /** 余额缓存的更新时间（Unix 秒） */
   balanceUpdatedAt?: number
+  /** 余额缓存是否已超过 5 分钟新鲜 TTL（true 表示展示“上次”历史缓存余额） */
+  balanceStale?: boolean
   /** 凭据添加（创建）时间（RFC3339 格式）；旧凭据缺失时为 undefined */
   createdAt?: string
 }
@@ -673,12 +675,40 @@ export interface ModelDistribution {
 
 export interface CredentialActivity {
   todayCalls: number
+  /** 今日（本地 0 点起）累计消耗积分 */
+  todayCredits?: number
   rpm: number
+  /** 最近 60 秒成功请求数 */
+  rpmSuccess?: number
+  /** 最近 60 秒失败请求数 */
+  rpmErrors?: number
+  /** 最近 60 秒消耗积分 */
+  recentCredits?: number
   /** 当前进行中的请求数（实时，随活跃度 5 秒轮询；老版本后端不返回） */
   inFlight?: number
 }
 
 export type CredentialActivityResponse = Record<string, CredentialActivity>
+
+/** 凭据管理顶部池级 KPI 汇总指标 */
+export interface CredentialPoolMetrics {
+  totalCredentials: number
+  enabledCredentials: number
+  availableCredentials: number
+  remainingCredits: number
+  balanceFreshCount: number
+  balanceStaleCount: number
+  balanceUnknownCount: number
+  estimatedRemainingHours: number | null
+  burnRateCreditsPerMin: number
+  todayConsumedCredits: number
+  enabledRecent1mCredits: number
+  availableRpm: number
+  availableRpmSuccess: number
+  availableRpmErrors: number
+  loadBalancingMode: 'priority' | 'balanced' | string
+  invertPriority: boolean
+}
 
 export interface CredentialDistribution {
   credentialId: number

@@ -6,7 +6,7 @@
 //!
 //! 启动时扫描历史 JSONL 文件重建聚合，保证重启后趋势图不丢数据。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -23,6 +23,8 @@ const HOUR_BUCKETS: usize = 24 * 31;
 /// 天桶数量（31 天）
 const DAY_BUCKETS: usize = 31;
 const RPM_WINDOW_SECS: i64 = 60;
+/// 池级积分消耗速率平滑窗口（5 分钟），避免单分钟请求波动导致剩余可用时间剧烈抖动
+const BURN_RATE_WINDOW_SECS: i64 = 300;
 
 /// 单次请求的用量记录（与 JSONL 一行一一对应）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,12 +228,21 @@ pub struct UsageAggregator {
     inner: parking_lot::RwLock<AggregatorInner>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct RecentCredentialBucket {
+    calls: u64,
+    success_calls: u64,
+    error_calls: u64,
+    credits: f64,
+}
+
 struct AggregatorInner {
     /// 小时桶（环形数组按桶起始时间索引），最近 31 天
     hour_buckets: Vec<BucketEntry>,
     /// 天桶（按本地日期），最近 31 天
     day_buckets: Vec<BucketEntry>,
-    recent_credential_calls: BTreeMap<i64, HashMap<u64, u64>>,
+    /// 按秒记录最近 5 分钟内各凭据的完成请求与积分消耗（供 1 分钟 RPM/积分与 5 分钟消耗速率复用）
+    recent_credential_metrics: BTreeMap<i64, HashMap<u64, RecentCredentialBucket>>,
 }
 
 /// 预设聚合查询时间范围
@@ -330,11 +341,30 @@ pub struct CredentialDistribution {
     pub errors: u64,
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialActivity {
     pub today_calls: u64,
+    pub today_credits: f64,
     pub rpm: u64,
+    pub rpm_success: u64,
+    pub rpm_errors: u64,
+    pub recent_credits: f64,
+}
+
+/// 账号池实时活跃与消耗汇总（供凭据管理顶部 KPI 看板使用）
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct PoolActivitySummary {
+    /// 今日（本地 0 点起）全部凭据累计消耗积分
+    pub today_total_credits: f64,
+    /// 当前启用凭据最近 60 秒消耗积分
+    pub enabled_recent_1m_credits: f64,
+    /// 当前启用凭据近期平均消耗速率（积分/分钟，5 分钟平滑窗口）
+    pub enabled_burn_rate_per_min: f64,
+    /// 当前可用凭据最近 60 秒总 RPM 及成功/失败拆分
+    pub available_rpm: u64,
+    pub available_rpm_success: u64,
+    pub available_rpm_errors: u64,
 }
 
 /// 入口 Key 分布
@@ -374,7 +404,7 @@ impl UsageAggregator {
             inner: parking_lot::RwLock::new(AggregatorInner {
                 hour_buckets: Vec::new(),
                 day_buckets: Vec::new(),
-                recent_credential_calls: BTreeMap::new(),
+                recent_credential_metrics: BTreeMap::new(),
             }),
         }
     }
@@ -461,22 +491,31 @@ impl UsageAggregator {
 
         let now_ts = now.timestamp();
         let latest_ts = inner
-            .recent_credential_calls
+            .recent_credential_metrics
             .last_key_value()
             .map(|(timestamp, _)| (*timestamp).max(now_ts))
             .unwrap_or(now_ts);
-        let cutoff = latest_ts - RPM_WINDOW_SECS;
+        let cutoff = latest_ts - BURN_RATE_WINDOW_SECS;
         inner
-            .recent_credential_calls
+            .recent_credential_metrics
             .retain(|timestamp, _| *timestamp > cutoff);
         let request_ts = dt.timestamp();
         if rec.credential_id != 0 && request_ts > cutoff && request_ts <= now_ts {
-            *inner
-                .recent_credential_calls
+            let entry = inner
+                .recent_credential_metrics
                 .entry(request_ts)
                 .or_default()
                 .entry(rec.credential_id)
-                .or_default() += 1;
+                .or_default();
+            entry.calls += 1;
+            if rec.status == "success" {
+                entry.success_calls += 1;
+            } else {
+                entry.error_calls += 1;
+            }
+            if rec.credits.is_finite() && rec.credits > 0.0 {
+                entry.credits += rec.credits;
+            }
         }
     }
 
@@ -493,21 +532,92 @@ impl UsageAggregator {
                 .is_some_and(|start| start.with_timezone(&Local).date_naive() == today);
             if is_today {
                 for (credential_id, stats) in &bucket.by_credential {
-                    activity.entry(*credential_id).or_default().today_calls += stats.calls;
+                    let entry = activity.entry(*credential_id).or_default();
+                    entry.today_calls += stats.calls;
+                    if stats.credits.is_finite() && stats.credits > 0.0 {
+                        entry.today_credits += stats.credits;
+                    }
                 }
             }
         }
         let now_ts = now.timestamp();
-        for counts in inner
-            .recent_credential_calls
+        for metrics in inner
+            .recent_credential_metrics
             .range((now_ts - RPM_WINDOW_SECS + 1)..=now_ts)
-            .map(|(_, counts)| counts)
+            .map(|(_, metrics)| metrics)
         {
-            for (credential_id, calls) in counts {
-                activity.entry(*credential_id).or_default().rpm += calls;
+            for (credential_id, m) in metrics {
+                let entry = activity.entry(*credential_id).or_default();
+                entry.rpm += m.calls;
+                entry.rpm_success += m.success_calls;
+                entry.rpm_errors += m.error_calls;
+                entry.recent_credits += m.credits;
             }
         }
         activity
+    }
+
+    /// 汇总账号池的今日积分消耗、启用凭据消耗速率（5 分钟平滑）与可用凭据实时 RPM
+    pub fn query_pool_activity_summary(
+        &self,
+        enabled_ids: &HashSet<u64>,
+        available_ids: &HashSet<u64>,
+    ) -> PoolActivitySummary {
+        self.query_pool_activity_summary_at(Utc::now(), enabled_ids, available_ids)
+    }
+
+    fn query_pool_activity_summary_at(
+        &self,
+        now: DateTime<Utc>,
+        enabled_ids: &HashSet<u64>,
+        available_ids: &HashSet<u64>,
+    ) -> PoolActivitySummary {
+        let inner = self.inner.read();
+        let today = now.with_timezone(&Local).date_naive();
+        let mut summary = PoolActivitySummary::default();
+
+        for bucket in &inner.day_buckets {
+            let is_today = DateTime::from_timestamp(bucket.ts, 0)
+                .is_some_and(|start| start.with_timezone(&Local).date_naive() == today);
+            if is_today && bucket.overall.credits.is_finite() && bucket.overall.credits > 0.0 {
+                summary.today_total_credits += bucket.overall.credits;
+            }
+        }
+
+        let now_ts = now.timestamp();
+        let rpm_start = now_ts - RPM_WINDOW_SECS + 1;
+        let burn_start = now_ts - BURN_RATE_WINDOW_SECS + 1;
+        let mut enabled_burn_credits = 0.0f64;
+        let mut earliest_enabled_ts: Option<i64> = None;
+
+        for (&ts, metrics) in inner.recent_credential_metrics.range(burn_start..=now_ts) {
+            let in_rpm_window = ts >= rpm_start;
+            for (credential_id, m) in metrics {
+                if enabled_ids.contains(credential_id) && m.credits > 0.0 {
+                    enabled_burn_credits += m.credits;
+                    earliest_enabled_ts = Some(match earliest_enabled_ts {
+                        Some(prev) => prev.min(ts),
+                        None => ts,
+                    });
+                    if in_rpm_window {
+                        summary.enabled_recent_1m_credits += m.credits;
+                    }
+                }
+                if in_rpm_window && available_ids.contains(credential_id) {
+                    summary.available_rpm += m.calls;
+                    summary.available_rpm_success += m.success_calls;
+                    summary.available_rpm_errors += m.error_calls;
+                }
+            }
+        }
+
+        if enabled_burn_credits > 0.0 {
+            let earliest = earliest_enabled_ts.unwrap_or(now_ts);
+            let span_secs = (now_ts - earliest + 1).clamp(RPM_WINDOW_SECS, BURN_RATE_WINDOW_SECS);
+            summary.enabled_burn_rate_per_min = enabled_burn_credits / (span_secs as f64 / 60.0);
+        }
+
+        summary
     }
 
     /// 时序数据查询
@@ -889,19 +999,29 @@ mod tests {
             activity[&7],
             CredentialActivity {
                 today_calls: 5,
-                rpm: 3
+                today_credits: 0.0,
+                rpm: 3,
+                rpm_success: 2,
+                rpm_errors: 1,
+                recent_credits: 0.0,
             }
         );
         assert_eq!(
             activity[&8],
             CredentialActivity {
                 today_calls: 1,
-                rpm: 1
+                today_credits: 0.0,
+                rpm: 1,
+                rpm_success: 1,
+                rpm_errors: 0,
+                recent_credits: 0.0,
             }
         );
         let json = serde_json::to_value(activity).unwrap();
         assert_eq!(json["7"]["todayCalls"], 5);
         assert_eq!(json["7"]["rpm"], 3);
+        assert_eq!(json["7"]["rpmSuccess"], 2);
+        assert_eq!(json["7"]["rpmErrors"], 1);
     }
 
     #[test]
@@ -918,7 +1038,11 @@ mod tests {
             aggregator.query_credential_activity_at(now + Duration::seconds(60))[&7],
             CredentialActivity {
                 today_calls: 1,
-                rpm: 0
+                today_credits: 0.0,
+                rpm: 0,
+                rpm_success: 0,
+                rpm_errors: 0,
+                recent_credits: 0.0,
             }
         );
     }
@@ -944,7 +1068,11 @@ mod tests {
             aggregator.query_credential_activity_at(now)[&7],
             CredentialActivity {
                 today_calls: 1,
-                rpm: 2
+                today_credits: 0.0,
+                rpm: 2,
+                rpm_success: 1,
+                rpm_errors: 1,
+                recent_credits: 0.0,
             }
         );
         assert!(
@@ -968,7 +1096,11 @@ mod tests {
             aggregator.query_credential_activity_at(now)[&7],
             CredentialActivity {
                 today_calls: 4,
-                rpm: 3
+                today_credits: 0.0,
+                rpm: 3,
+                rpm_success: 3,
+                rpm_errors: 0,
+                recent_credits: 0.0,
             }
         );
     }
@@ -985,7 +1117,11 @@ mod tests {
             aggregator.query_credential_activity_at(later)[&7],
             CredentialActivity {
                 today_calls: 2,
-                rpm: 2
+                today_credits: 0.0,
+                rpm: 2,
+                rpm_success: 2,
+                rpm_errors: 0,
+                recent_credits: 0.0,
             }
         );
     }
@@ -994,18 +1130,21 @@ mod tests {
     fn credential_activity_bounds_recent_buckets_and_ignores_future_rpm() {
         let aggregator = UsageAggregator::new();
         let start = activity_test_time();
-        for elapsed in 0..=120 {
+        for elapsed in 0..=400 {
             let now = start + Duration::seconds(elapsed);
             aggregator.ingest_at(&activity_record(7, now, "success"), now);
         }
-        let now = start + Duration::seconds(120);
+        let now = start + Duration::seconds(400);
         aggregator.ingest_at(&activity_record(7, start, "success"), now);
         aggregator.ingest_at(
             &activity_record(7, now + Duration::seconds(1), "success"),
             now,
         );
 
-        assert_eq!(aggregator.inner.read().recent_credential_calls.len(), 60);
+        assert_eq!(
+            aggregator.inner.read().recent_credential_metrics.len(),
+            BURN_RATE_WINDOW_SECS as usize
+        );
         assert_eq!(aggregator.query_credential_activity_at(now)[&7].rpm, 60);
     }
 
@@ -1025,13 +1164,51 @@ mod tests {
             aggregator.query_credential_activity_at(now)[&7],
             CredentialActivity {
                 today_calls: 2,
-                rpm: 2
+                today_credits: 0.0,
+                rpm: 2,
+                rpm_success: 1,
+                rpm_errors: 1,
+                recent_credits: 0.0,
             }
         );
         for entry in std::fs::read_dir(&directory).unwrap() {
             std::fs::remove_file(entry.unwrap().path()).unwrap();
         }
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn pool_activity_summary_tracks_burn_rate_and_available_rpm_split() {
+        let aggregator = UsageAggregator::new();
+        let now = activity_test_time();
+        let make = |cred_id: u64, age_secs: i64, status: &str, credits: f64| UsageRecord {
+            credits,
+            ..activity_record(cred_id, now - Duration::seconds(age_secs), status)
+        };
+        // #1 启用且可用：299 秒前消耗 10 积分，10 秒前成功 20 积分、失败 0 积分
+        aggregator.ingest_at(&make(1, 299, "success", 10.0), now);
+        aggregator.ingest_at(&make(1, 10, "success", 20.0), now);
+        aggregator.ingest_at(&make(1, 5, "error", 0.0), now);
+        // #2 启用但冷却（不在 available_ids）：20 秒前消耗 15 积分
+        aggregator.ingest_at(&make(2, 20, "success", 15.0), now);
+        // #3 已禁用（不在 enabled_ids）：1 小时前消耗 100 积分
+        aggregator.ingest_at(&make(3, 3600, "success", 100.0), now);
+
+        let enabled: HashSet<u64> = [1, 2].into_iter().collect();
+        let available: HashSet<u64> = [1].into_iter().collect();
+        let summary = aggregator.query_pool_activity_summary_at(now, &enabled, &available);
+
+        assert!((summary.today_total_credits - 145.0).abs() < 1e-6);
+        assert!((summary.enabled_recent_1m_credits - 35.0).abs() < 1e-6);
+        // 5 分钟（300 秒）窗口内启用凭据总消耗 45 积分 → 9.0 积分/分钟
+        assert!((summary.enabled_burn_rate_per_min - 9.0).abs() < 1e-6);
+        assert_eq!(summary.available_rpm, 2);
+        assert_eq!(summary.available_rpm_success, 1);
+        assert_eq!(summary.available_rpm_errors, 1);
+
+        let act = aggregator.query_credential_activity_at(now);
+        assert!((act[&1].recent_credits - 20.0).abs() < 1e-6);
+        assert!((act[&1].today_credits - 30.0).abs() < 1e-6);
     }
 
     #[test]

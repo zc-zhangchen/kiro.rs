@@ -203,6 +203,9 @@ pub struct CredentialStatusItem {
     /// 余额缓存的更新时间（Unix 秒，仅在 balance 有值时返回）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance_updated_at: Option<f64>,
+    /// 余额缓存是否已超过 5 分钟新鲜 TTL（true 表示展示“上次”历史缓存余额）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub balance_stale: bool,
     /// 凭据添加（创建）时间（RFC3339 格式）；旧凭据缺失时为 None
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
@@ -260,6 +263,42 @@ pub struct CredentialActivityView {
     pub activity: super::usage_stats::CredentialActivity,
     /// 当前进行中的请求数（实时）
     pub in_flight: u32,
+}
+
+/// 凭据管理顶部池级 KPI 汇总指标
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialPoolMetricsResponse {
+    /// 凭据总数
+    pub total_credentials: usize,
+    /// 启用中凭据数（未禁用）
+    pub enabled_credentials: usize,
+    /// 当前可参与调度的可用凭据数（未禁用、未冷却、未超额）
+    pub available_credentials: usize,
+    /// 启用凭据总剩余积分（新鲜 + 上次历史缓存；单凭据负余额按 0 计入）
+    pub remaining_credits: f64,
+    /// 启用凭据中余额缓存处于 5 分钟新鲜 TTL 内的数量
+    pub balance_fresh_count: usize,
+    /// 启用凭据中余额缓存已超 5 分钟、使用“上次”缓存的数量
+    pub balance_stale_count: usize,
+    /// 启用凭据中尚未获取余额的数量
+    pub balance_unknown_count: usize,
+    /// 按近期平均消耗速率估算的剩余可用小时数（无消耗或无已知余额时为 None）
+    pub estimated_remaining_hours: Option<f64>,
+    /// 启用凭据近期平均消耗速率（积分/分钟，5 分钟平滑窗口）
+    pub burn_rate_credits_per_min: f64,
+    /// 今日全部凭据累计已消耗积分
+    pub today_consumed_credits: f64,
+    /// 启用凭据近 1 分钟已消耗积分
+    pub enabled_recent_1m_credits: f64,
+    /// 可用凭据近 1 分钟总 RPM 及成功/失败拆分
+    pub available_rpm: u64,
+    pub available_rpm_success: u64,
+    pub available_rpm_errors: u64,
+    /// 当前调度模式（"priority" 或 "balanced"）
+    pub load_balancing_mode: String,
+    /// 优先级模式是否开启反转
+    pub invert_priority: bool,
 }
 
 /// 修改单凭据并发上限响应

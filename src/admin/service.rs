@@ -50,7 +50,7 @@ use super::types::{
     AuditSuspendedRequest, AuditSuspendedResponse, AvailableModelItem, AvailableModelsResponse, BalanceResponse, BatchAddProxyRequest,
     BatchImportEvent, CacheMeteringConfigResponse, CacheMeteringStatsResponse,
     CheckRateLimitRequest, CredentialMetadataDetail, CredentialMetadataSchemaConfig,
-    CredentialStateCounts, CredentialStatusItem, CredentialsExportResponse, CredentialsQuery,
+    CredentialPoolMetricsResponse, CredentialStateCounts, CredentialStatusItem, CredentialsExportResponse, CredentialsQuery,
     CredentialsStatusResponse, CustomHeadersConfigResponse, CustomModelItem, CustomModelsConfigResponse, EnableOverageAllResult,
     ExportedAccount, ExportedCredentials, GitHubRateLimitInfo, ImageUpdateResponse,
     LoadBalancingModeResponse, LogGovernanceConfigResponse, ModelApiRetryConfigResponse,
@@ -979,11 +979,13 @@ impl AdminService {
             .entries
             .into_iter()
             .map(|entry| {
-                let (balance, balance_updated_at) = balance_snapshot
+                let (balance, balance_updated_at, balance_stale) = balance_snapshot
                     .get(&entry.id)
-                    .filter(|c| (now_ts - c.cached_at) < BALANCE_CACHE_TTL_SECS as f64)
-                    .map(|c| (Some(c.data.clone()), Some(c.cached_at)))
-                    .unwrap_or((None, None));
+                    .map(|c| {
+                        let stale = (now_ts - c.cached_at) >= BALANCE_CACHE_TTL_SECS as f64;
+                        (Some(c.data.clone()), Some(c.cached_at), stale)
+                    })
+                    .unwrap_or((None, None, false));
                 let metadata = credential_metadata_details(&entry.metadata, &metadata_schema);
 
                 CredentialStatusItem {
@@ -1021,6 +1023,7 @@ impl AdminService {
                     metadata,
                     balance,
                     balance_updated_at,
+                    balance_stale,
                     created_at: entry.created_at,
                 }
             })
@@ -1036,7 +1039,12 @@ impl AdminService {
                 }
             } else if credential.throttled_remaining_secs.unwrap_or(0) > 0 {
                 "throttled"
-            } else if credential.balance.as_ref().is_some_and(|balance| balance.remaining <= 0.0 || balance.usage_percentage >= 100.0) {
+            } else if !credential.balance_stale
+                && credential
+                    .balance
+                    .as_ref()
+                    .is_some_and(|balance| balance.remaining <= 0.0 || balance.usage_percentage >= 100.0)
+            {
                 "quota"
             } else {
                 "healthy"
@@ -1485,6 +1493,87 @@ impl AdminService {
     /// 每个凭据当前进行中的请求数（实时，供活跃度轮询使用）
     pub fn credential_in_flight_counts(&self) -> Vec<(u64, u32)> {
         self.token_manager.in_flight_counts()
+    }
+
+    /// 汇总凭据池级 KPI 指标（不受分页影响，每 5 秒轮询）
+    pub fn get_credential_pool_metrics(
+        &self,
+        usage_aggregator: &crate::admin::usage_stats::UsageAggregator,
+    ) -> CredentialPoolMetricsResponse {
+        let snapshot = self.token_manager.snapshot();
+        let balance_snapshot: HashMap<u64, CachedBalance> = self.balance_cache.lock().clone();
+        let now_ts = Utc::now().timestamp() as f64;
+
+        let mut enabled_ids = HashSet::new();
+        let mut available_ids = HashSet::new();
+        let mut remaining_credits = 0.0f64;
+        let mut balance_fresh_count = 0usize;
+        let mut balance_stale_count = 0usize;
+        let mut balance_unknown_count = 0usize;
+
+        for entry in &snapshot.entries {
+            if entry.disabled {
+                continue;
+            }
+            enabled_ids.insert(entry.id);
+
+            let cached = balance_snapshot.get(&entry.id);
+            let is_fresh = cached
+                .is_some_and(|c| (now_ts - c.cached_at) < BALANCE_CACHE_TTL_SECS as f64);
+
+            match cached {
+                Some(c) => {
+                    if is_fresh {
+                        balance_fresh_count += 1;
+                    } else {
+                        balance_stale_count += 1;
+                    }
+                    if c.data.remaining.is_finite() && c.data.remaining > 0.0 {
+                        remaining_credits += c.data.remaining;
+                    }
+                }
+                None => {
+                    balance_unknown_count += 1;
+                }
+            }
+
+            let is_throttled = entry.throttled_remaining_secs.unwrap_or(0) > 0;
+            let is_fresh_quota_exceeded = is_fresh
+                && cached.is_some_and(|c| {
+                    c.data.remaining <= 0.0 || c.data.usage_percentage >= 100.0
+                });
+            if !is_throttled && !is_fresh_quota_exceeded {
+                available_ids.insert(entry.id);
+            }
+        }
+
+        let activity = usage_aggregator.query_pool_activity_summary(&enabled_ids, &available_ids);
+        let estimated_remaining_hours = if activity.enabled_burn_rate_per_min > 1e-6
+            && (balance_fresh_count + balance_stale_count) > 0
+        {
+            Some((remaining_credits / activity.enabled_burn_rate_per_min) / 60.0)
+        } else {
+            None
+        };
+
+        CredentialPoolMetricsResponse {
+            total_credentials: snapshot.total,
+            enabled_credentials: enabled_ids.len(),
+            available_credentials: available_ids.len(),
+            remaining_credits,
+            balance_fresh_count,
+            balance_stale_count,
+            balance_unknown_count,
+            estimated_remaining_hours,
+            burn_rate_credits_per_min: activity.enabled_burn_rate_per_min,
+            today_consumed_credits: activity.today_total_credits,
+            enabled_recent_1m_credits: activity.enabled_recent_1m_credits,
+            available_rpm: activity.available_rpm,
+            available_rpm_success: activity.available_rpm_success,
+            available_rpm_errors: activity.available_rpm_errors,
+            load_balancing_mode: self.token_manager.get_load_balancing_mode(),
+            invert_priority: self.token_manager.get_invert_priority(),
+        }
     }
 
     /// 设置单个凭据的并发上限覆盖：`None` = 跟随全局，`Some(0)` = 不限制。
@@ -7049,11 +7138,151 @@ mod concurrency_limit_tests {
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
-        // 今天没有完成的请求也要返回该凭据，带上实时进行中请求数
+        // 今天没有完成的请求也要返回该凭据，带上实时进行中请求数与新拓展字段
         assert_eq!(
             body_json(response).await,
-            json!({"1": {"todayCalls": 0, "rpm": 0, "inFlight": 0}})
+            json!({
+                "1": {
+                    "todayCalls": 0,
+                    "todayCredits": 0.0,
+                    "rpm": 0,
+                    "rpmSuccess": 0,
+                    "rpmErrors": 0,
+                    "recentCredits": 0.0,
+                    "inFlight": 0
+                }
+            })
         );
+    }
+
+    #[tokio::test]
+    async fn credential_pool_metrics_and_stale_balance_snapshot() {
+        let creds = vec![
+            KiroCredentials {
+                id: Some(1),
+                access_token: Some("t1".into()),
+                refresh_token: Some("r1-".repeat(12)),
+                ..KiroCredentials::default()
+            },
+            KiroCredentials {
+                id: Some(2),
+                access_token: Some("t2".into()),
+                refresh_token: Some("r2-".repeat(12)),
+                ..KiroCredentials::default()
+            },
+            KiroCredentials {
+                id: Some(3),
+                access_token: Some("t3".into()),
+                refresh_token: Some("r3-".repeat(12)),
+                disabled: true,
+                ..KiroCredentials::default()
+            },
+        ];
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), creds, None, None, false).unwrap(),
+        );
+        let service = AdminService::new(manager, Vec::new());
+        let now = Utc::now().timestamp() as f64;
+        let sample_balance = |id: u64, remaining: f64| BalanceResponse {
+            id,
+            subscription_title: Some("PRO".into()),
+            current_usage: 100.0 - remaining,
+            usage_limit: 100.0,
+            remaining,
+            usage_percentage: 100.0 - remaining,
+            next_reset_at: Some(now + 86_400.0),
+            overage_enabled: Some(false),
+            overage_capable: Some(true),
+            overage_capability_raw: None,
+        };
+        {
+            let mut cache = service.balance_cache.lock();
+            // #1 新鲜缓存（60 秒前）
+            cache.insert(
+                1,
+                CachedBalance {
+                    cached_at: now - 60.0,
+                    data: sample_balance(1, 60.0),
+                    valid_until: None,
+                    confirmed_quota_exceeded_episode: None,
+                    retired_quota_exceeded_episode: None,
+                },
+            );
+            // #2 上次历史缓存（10 分钟前，已超 5 分钟 TTL）
+            cache.insert(
+                2,
+                CachedBalance {
+                    cached_at: now - 600.0,
+                    data: sample_balance(2, 120.0),
+                    valid_until: None,
+                    confirmed_quota_exceeded_episode: None,
+                    retired_quota_exceeded_episode: None,
+                },
+            );
+        }
+
+        // get_all_credentials 应保留上次余额并标明 balanceStale=true
+        let list = service.get_all_credentials();
+        let c1 = list.credentials.iter().find(|c| c.id == 1).unwrap();
+        let c2 = list.credentials.iter().find(|c| c.id == 2).unwrap();
+        assert!(c1.balance.is_some() && !c1.balance_stale);
+        assert!(c2.balance.is_some() && c2.balance_stale);
+
+        let agg = Arc::new(crate::admin::usage_stats::UsageAggregator::new());
+        agg.ingest(&crate::admin::usage_stats::UsageRecord {
+            ts: Utc::now().to_rfc3339(),
+            key_id: 0,
+            credential_id: 1,
+            model: "claude-sonnet-4.8".into(),
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            credits: 30.0,
+            duration_ms: 200,
+            status: "success".into(),
+        });
+        agg.ingest(&crate::admin::usage_stats::UsageRecord {
+            ts: Utc::now().to_rfc3339(),
+            key_id: 0,
+            credential_id: 2,
+            model: "claude-sonnet-4.8".into(),
+            input_tokens: 10,
+            output_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            credits: 0.0,
+            duration_ms: 50,
+            status: "error".into(),
+        });
+
+        let state = crate::admin::middleware::AdminState::new(
+            "fixture-admin",
+            service,
+            Arc::new(crate::admin::client_keys::ClientKeyManager::new()),
+            agg,
+            Arc::new(crate::admin::trace_db::TraceStore::open_in_memory().unwrap()),
+            Arc::new(crate::admin::groups::GroupManager::new()),
+        );
+        let resp = crate::admin::handlers::stats_credential_pool_metrics(State(state))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let metrics = body_json(resp).await;
+        assert_eq!(metrics["totalCredentials"], 3);
+        assert_eq!(metrics["enabledCredentials"], 2);
+        assert_eq!(metrics["availableCredentials"], 2);
+        assert_eq!(metrics["balanceFreshCount"], 1);
+        assert_eq!(metrics["balanceStaleCount"], 1);
+        assert_eq!(metrics["balanceUnknownCount"], 0);
+        assert!((metrics["remainingCredits"].as_f64().unwrap() - 180.0).abs() < 1e-6);
+        assert!((metrics["todayConsumedCredits"].as_f64().unwrap() - 30.0).abs() < 1e-6);
+        assert!((metrics["enabledRecent1mCredits"].as_f64().unwrap() - 30.0).abs() < 1e-6);
+        // 180 积分 / (30 积分/分钟) / 60 = 0.1 小时
+        assert!((metrics["estimatedRemainingHours"].as_f64().unwrap() - 0.1).abs() < 1e-4);
+        assert_eq!(metrics["availableRpm"], 2);
+        assert_eq!(metrics["availableRpmSuccess"], 1);
+        assert_eq!(metrics["availableRpmErrors"], 1);
     }
 
     /// 编辑凭据：maxConcurrency 缺省不修改、null 跟随全局、0 不限制、n 单独设置，超范围 400。

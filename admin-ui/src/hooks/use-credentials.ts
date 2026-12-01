@@ -144,6 +144,7 @@ export function useSetDisabled() {
       setCredentialDisabled(id, disabled),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }
@@ -191,6 +192,7 @@ export function useResetFailure() {
     mutationFn: (id: number) => resetCredentialFailure(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }
@@ -213,6 +215,7 @@ export function useClearThrottle() {
     mutationFn: (id: number) => clearThrottle(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }
@@ -224,6 +227,7 @@ export function useAddCredential() {
     mutationFn: (req: AddCredentialRequest) => addCredential(req),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }
@@ -235,6 +239,7 @@ export function useDeleteCredential() {
     mutationFn: (id: number) => deleteCredential(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }
@@ -269,6 +274,7 @@ export function useUpdateRefreshToken() {
       updateRefreshToken(id, req),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }
@@ -302,6 +308,7 @@ export function useSetLoadBalancingMode() {
       queryClient.invalidateQueries({ queryKey: ['loadBalancingMode'] })
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
       queryClient.invalidateQueries({ queryKey: ['current-credential-models'] })
+      queryClient.invalidateQueries({ queryKey: ['stats', 'credential-pool-metrics'] })
     },
   })
 }

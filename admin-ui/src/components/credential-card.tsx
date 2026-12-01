@@ -83,6 +83,10 @@ interface CredentialCardProps {
   selected: boolean;
   onToggleSelect: (id: number) => void;
   balance: BalanceResponse | null;
+  /** 余额更新时间（Unix 秒）；手动刷新余额后由父组件传入最新时间戳覆盖旧值 */
+  balanceUpdatedAt?: number;
+  /** 余额缓存是否已超过 5 分钟新鲜 TTL（true 表示展示“上次”历史缓存余额） */
+  balanceStale?: boolean;
   loadingBalance: boolean;
   onRefreshBalance: (id: number) => void | Promise<void>;
   /** 该凭据的失败分类计数（来自 trace 聚合）；无数据时回退 totalFailureCount */
@@ -329,6 +333,8 @@ function CredentialCardImpl({
   selected,
   onToggleSelect,
   balance,
+  balanceUpdatedAt,
+  balanceStale = false,
   loadingBalance,
   onRefreshBalance,
   failureStats,
@@ -359,20 +365,76 @@ function CredentialCardImpl({
       : loadingActivity
         ? "正在加载请求统计"
         : "暂无请求统计数据";
+  const recentCredits = displayedActivity?.recentCredits ?? 0;
+  const hasRpmSplit =
+    displayedActivity !== undefined &&
+    typeof displayedActivity.rpmSuccess === "number" &&
+    typeof displayedActivity.rpmErrors === "number";
+  const formatRecentCredits = (value: number) => {
+    if (!Number.isFinite(value) || value <= 0) return "0.00";
+    return value >= 100 ? value.toFixed(1) : value.toFixed(2);
+  };
   const activityStats = (
     <>
-      <span title={displayedActivity
-        ? `今日请求数：${displayedActivity.todayCalls.toLocaleString("zh-CN")}（服务端本地零点起，完成时记账，含成功和失败）`
-        : activityUnavailable}>
-        今日 <span className={cn("tabular-nums text-foreground/80", activityError && "text-destructive")}>
+      <span
+        title={
+          displayedActivity
+            ? `今日请求数：${displayedActivity.todayCalls.toLocaleString("zh-CN")}${
+                typeof displayedActivity.todayCredits === "number"
+                  ? ` · 今日消耗 ${displayedActivity.todayCredits.toFixed(2)} 积分`
+                  : ""
+              }（服务端本地零点起，完成时记账，含成功和失败）`
+            : activityUnavailable
+        }
+      >
+        今日{" "}
+        <span className={cn("tabular-nums text-foreground/80", activityError && "text-destructive")}>
           {displayedActivity ? formatCompactNumber(displayedActivity.todayCalls) : "—"}
         </span>
       </span>
-      <span title={displayedActivity
-        ? `实时 RPM：最近 60 秒完成 ${displayedActivity.rpm.toLocaleString("zh-CN")} 次请求（含成功和失败，每 5 秒刷新）`
-        : activityUnavailable}>
-        实时 <span className={cn("tabular-nums text-foreground/80", activityError && "text-destructive")}>
-          {displayedActivity ? formatCompactNumber(displayedActivity.rpm) : "—"} RPM
+      <span
+        title={
+          displayedActivity
+            ? `最近 60 秒：消耗 ${recentCredits.toFixed(2)} 积分，完成 ${displayedActivity.rpm.toLocaleString("zh-CN")} 次请求${
+                hasRpmSplit
+                  ? `（成功 ${displayedActivity.rpmSuccess} / 失败 ${displayedActivity.rpmErrors}）`
+                  : ""
+              }（每 5 秒刷新）`
+            : activityUnavailable
+        }
+      >
+        实时{" "}
+        <span className={cn("tabular-nums text-foreground/80", activityError && "text-destructive")}>
+          {displayedActivity ? (
+            <>
+              {displayedActivity.rpm > 0 || recentCredits > 0 ? (
+                <>
+                  <span>{formatRecentCredits(recentCredits)}</span>
+                  <span className="text-muted-foreground/60"> / </span>
+                </>
+              ) : null}
+              {formatCompactNumber(displayedActivity.rpm)} RPM
+              {hasRpmSplit && displayedActivity.rpm > 0 && (
+                <span className="ml-0.5 text-[10px] text-muted-foreground">
+                  (
+                  <span className="text-emerald-600 dark:text-emerald-400">
+                    {displayedActivity.rpmSuccess}
+                  </span>
+                  /
+                  <span
+                    className={cn(
+                      (displayedActivity.rpmErrors ?? 0) > 0 && "text-destructive font-medium",
+                    )}
+                  >
+                    {displayedActivity.rpmErrors}
+                  </span>
+                  )
+                </span>
+              )}
+            </>
+          ) : (
+            "— RPM"
+          )}
         </span>
       </span>
     </>
@@ -577,8 +639,33 @@ function CredentialCardImpl({
     return credential.authMethod;
   })();
 
-  const isQuotaExceeded = balance
-    ? balance.remaining <= 0 || balance.usagePercentage >= 100
+  const effectiveBalanceUpdatedAt = balanceUpdatedAt ?? credential.balanceUpdatedAt;
+  const balanceFreshnessBadge = balance ? (
+    <span
+      className={cn(
+        "inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none",
+        balanceStale
+          ? "border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+          : "border border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+      )}
+      title={
+        effectiveBalanceUpdatedAt
+          ? `${balanceStale ? "上次历史缓存" : "当前新鲜缓存"}：更新于 ${new Date(
+              effectiveBalanceUpdatedAt * 1000,
+            ).toLocaleString("zh-CN")}`
+          : balanceStale
+            ? "上次历史缓存余额，点击刷新获取最新"
+            : "当前新鲜缓存余额（5 分钟内）"
+      }
+    >
+      {balanceStale ? "上次" : "当前"}
+    </span>
+  ) : null;
+
+  // 仅新鲜余额参与“已超额”与处置意图判定，避免上次历史缓存污染色轨与快捷操作按钮
+  const freshBalance = balanceStale ? null : balance;
+  const isQuotaExceeded = freshBalance
+    ? freshBalance.remaining <= 0 || freshBalance.usagePercentage >= 100
     : false;
 
   const disabledByQuota =
@@ -586,7 +673,7 @@ function CredentialCardImpl({
   const reasonStyle = getDisabledReasonStyle(credential.disabledReason);
   const isThrottled = !credential.disabled && throttleRemaining > 0;
 
-  const disposition = getDisposition(credential, balance, throttleRemaining);
+  const disposition = getDisposition(credential, freshBalance, throttleRemaining);
 
   const runDisposition = () => {
     switch (disposition.action) {
@@ -1050,7 +1137,8 @@ function CredentialCardImpl({
                   ? `-$${formatNumber(Math.abs(balance.remaining))}`
                   : `$${formatNumber(balance.remaining)}`}
               </span>
-              <span className="text-muted-foreground text-[11px]">
+              <span className="inline-flex items-center gap-1 text-muted-foreground text-[11px]">
+                {balanceFreshnessBadge}
                 {balance.usagePercentage.toFixed(0)}%
               </span>
             </div>
@@ -1432,6 +1520,7 @@ function CredentialCardImpl({
                           ? `-$${formatNumber(Math.abs(balance.remaining))}`
                           : `$${formatNumber(balance.remaining)}`}
                       </span>
+                      {balanceFreshnessBadge}
                     </div>
                     <OverageStatusPill balance={balance} />
                   </div>

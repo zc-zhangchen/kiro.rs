@@ -1,5 +1,13 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { getByCredential, getByKey, getByModel, getCredentialActivity, getOverview, getTimeSeries } from '@/api/stats'
+import {
+  getByCredential,
+  getByKey,
+  getByModel,
+  getCredentialActivity,
+  getCredentialPoolMetrics,
+  getOverview,
+  getTimeSeries,
+} from '@/api/stats'
 import type { StatsFilter, StatsRange, StatsTimeFilter } from '@/types/api'
 
 /**
@@ -31,6 +39,18 @@ export function useCredentialActivity() {
     staleTime: 5_000,
     refetchInterval: 5_000,
     refetchIntervalInBackground: false,
+    retry: false,
+  })
+}
+
+export function useCredentialPoolMetrics() {
+  return useQuery({
+    queryKey: ['stats', 'credential-pool-metrics'],
+    queryFn: getCredentialPoolMetrics,
+    staleTime: 5_000,
+    refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
+    placeholderData: keepPreviousData,
     retry: false,
   })
 }
